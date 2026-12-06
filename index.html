@@ -1,0 +1,2149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Physical Bitcoin Attacks — Interactive Map</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://unpkg.com">
+<link rel="preconnect" href="https://raw.githubusercontent.com">
+<link rel="preload" as="fetch" href="attacks.json" crossorigin>
+<link rel="preload" as="fetch" href="https://raw.githubusercontent.com/johan/world.geo.json/master/countries.geo.json" crossorigin>
+<!-- Defer Leaflet CSS so it doesn't block first paint; the custom <style> below
+     already frames the page, and Leaflet's own tiles/markers appear after JS+data load.
+     The preload form starts the fetch in parallel; onload swaps it to a real stylesheet. -->
+<link rel="preload" as="style" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      onload="this.onload=null;this.rel='stylesheet'">
+<noscript><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" /></noscript>
+<script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root {
+    /* Defaults = Cyberpunk. Overridden at runtime by applyTheme(). */
+    --bg: #05010d;
+    --bg2: #0a0618;
+    --panel: rgba(5, 1, 13, 0.88);
+    --border: #2b1b4d;
+    --text: #eae6ff;
+    --muted: #8f8ab0;
+    --pink: #ff2ec4;
+    --cyan: #00f0ff;
+    --yellow: #ffe600;
+    --purple: #9d4edd;
+    --glow1: rgba(255, 46, 196, 0.18);
+    --glow2: rgba(0, 240, 255, 0.14);
+    --glow3: rgba(157, 78, 221, 0.18);
+    --grid-color: rgba(0, 240, 255, 0.10);
+    --horizon-color: rgba(255, 46, 196, 0.6);
+    --scanline-opacity: 0.35;
+    --font-display: "Orbitron", sans-serif;
+    --font-body: "Rajdhani", sans-serif;
+    --clip: 8px;
+    --radius: 0;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { height: 100%; font-size: 1.000rem; }
+  /* Respect user font-size preferences: all rem units below scale from this */
+  body { height: 100%; font-size: 1rem; }
+  body {
+    font-family: var(--font-body);
+    background: var(--bg);
+    color: var(--text);
+    overflow: hidden;
+  }
+
+  /* ---------- Animated backdrop (visible behind the map) ---------- */
+  body::before {
+    content: "";
+    position: fixed; inset: 0; z-index: 0; pointer-events: none;
+    background:
+      radial-gradient(ellipse 80% 60% at 50% 120%, var(--glow1), transparent 60%),
+      radial-gradient(ellipse 60% 50% at 15% -10%, var(--glow2), transparent 60%),
+      radial-gradient(ellipse 50% 40% at 90% 0%, var(--glow3), transparent 60%),
+      linear-gradient(180deg, var(--bg) 0%, var(--bg2) 100%);
+  }
+  /* scanline overlay */
+  body::after {
+    content: "";
+    position: fixed; inset: 0; z-index: 9999; pointer-events: none;
+    background: repeating-linear-gradient(0deg, rgba(0,0,0,0.22) 0 1px, transparent 1px 3px);
+    opacity: var(--scanline-opacity); mix-blend-mode: overlay;
+  }
+
+  #map {
+    position: absolute; inset: 0; height: 100%; width: 100%;
+    background: transparent; z-index: 1;
+  }
+
+  /* ---------- Header ---------- */
+  #header {
+    position: absolute; top: 0; left: 0; right: 0; z-index: 1000;
+    background: linear-gradient(180deg, color-mix(in srgb, var(--bg2) 97%, transparent) 0%, color-mix(in srgb, var(--bg2) 88%, transparent) 80%, transparent 100%);
+    border-bottom: 1px solid var(--pink);
+    box-shadow: 0 0 18px color-mix(in srgb, var(--pink) 45%, transparent), inset 0 0 24px color-mix(in srgb, var(--cyan) 7%, transparent);
+    padding: 10px 18px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+    backdrop-filter: blur(8px);
+  }
+  #header h1 {
+    font-family: var(--font-display);
+    font-size: 0.938rem; font-weight: 900; letter-spacing: 1px;
+    color: var(--cyan); white-space: nowrap;
+    text-shadow: 0 0 8px color-mix(in srgb, var(--cyan) 90%, transparent), 0 0 24px color-mix(in srgb, var(--cyan) 50%, transparent);
+    text-transform: uppercase;
+  }
+  #header h1 span {
+    color: var(--text); font-family: var(--font-body); font-weight: 600;
+    font-size: 0.812rem; letter-spacing: 0.5px; text-transform: none;
+    text-shadow: none;
+  }
+
+  /* ---------- Theme picker ---------- */
+  .theme-pick { display: flex; align-items: center; gap: 8px; }
+  .theme-pick label {
+    font-family: var(--font-display); font-size: 0.625rem; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 1.5px; white-space: nowrap;
+  }
+  #theme-select {
+    font-family: var(--font-body); font-weight: 600;
+    background: color-mix(in srgb, var(--bg2) 90%, transparent); color: var(--text);
+    border: 1px solid var(--cyan);
+    padding: 5px 10px; font-size: 0.750rem; cursor: pointer; border-radius: var(--radius);
+    text-shadow: 0 0 6px color-mix(in srgb, var(--cyan) 40%, transparent);
+    max-width: 180px;
+  }
+  #theme-select:hover { box-shadow: 0 0 12px color-mix(in srgb, var(--cyan) 60%, transparent); }
+  #theme-select option { background: var(--bg2); color: var(--text); }
+
+  /* ---------- Metric toggle (per capita / total) ---------- */
+  .metric-pick { display: flex; align-items: center; gap: 8px; }
+  .metric-pick label {
+    font-family: var(--font-display); font-size: 0.625rem; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 1.5px; white-space: nowrap;
+  }
+  /* switch */
+  .metric-pick input[type="checkbox"] {
+    appearance: none; -webkit-appearance: none;
+    width: 34px; height: 18px; margin: 0; cursor: pointer; position: relative;
+    background: color-mix(in srgb, var(--border) 90%, transparent);
+    border: 1px solid var(--cyan);
+    clip-path: polygon(var(--clip) 0, 100% 0, 100% calc(100% - var(--clip)), calc(100% - var(--clip)) 100%, 0 100%, 0 var(--clip));
+    transition: background 0.15s ease;
+  }
+  .metric-pick input[type="checkbox"]::after {
+    content: ""; position: absolute; top: 1px; left: 1px;
+    width: 14px; height: 14px;
+    background: var(--muted);
+    clip-path: polygon(var(--clip) 0, 100% 0, 100% calc(100% - var(--clip)), calc(100% - var(--clip)) 100%, 0 100%, 0 var(--clip));
+    transition: left 0.15s ease, background 0.15s ease;
+  }
+  .metric-pick input[type="checkbox"]:checked {
+    background: var(--pink);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--pink) 70%, transparent);
+  }
+  .metric-pick input[type="checkbox"]:checked::after {
+    left: 17px;
+    background: var(--bg);
+  }
+
+  /* ---------- Year filter ---------- */
+  #year-filter {
+    display: flex; align-items: center; gap: 12px; flex: 1; min-width: 300px;
+    flex-wrap: wrap; /* let the year text drop below the slider if space runs out */
+  }
+  #year-filter label {
+    font-family: var(--font-display); font-size: 0.625rem; color: var(--muted);
+    white-space: nowrap; text-transform: uppercase; letter-spacing: 1.5px;
+  }
+  .range-track {
+    position: absolute; left: 0; right: 0; top: 12px; height: 4px;
+    background: color-mix(in srgb, var(--border) 90%, transparent); border-radius: 2px;
+    box-shadow: inset 0 0 6px rgba(0,0,0,0.8);
+  }
+  .range-fill {
+    position: absolute; top: 12px; height: 4px; border-radius: 2px;
+    background: linear-gradient(90deg, var(--cyan), var(--pink));
+    box-shadow: 0 0 10px color-mix(in srgb, var(--pink) 80%, transparent), 0 0 20px color-mix(in srgb, var(--cyan) 50%, transparent);
+  }
+  input[type="range"].yr {
+    position: absolute; left: 0; top: 3px; width: 100%; margin: 0;
+    -webkit-appearance: none; appearance: none; background: none; pointer-events: none; height: 22px;
+  }
+  input[type="range"].yr::-webkit-slider-thumb {
+    -webkit-appearance: none; pointer-events: auto;
+    width: 16px; height: 16px; border-radius: 2px;
+    background: var(--yellow); border: 2px solid var(--bg); cursor: pointer;
+    box-shadow: 0 0 10px color-mix(in srgb, var(--yellow) 90%, transparent);
+  }
+  input[type="range"].yr::-moz-range-thumb {
+    pointer-events: auto;
+    width: 13px; height: 13px; border-radius: 2px;
+    background: var(--yellow); border: 2px solid var(--bg); cursor: pointer;
+    box-shadow: 0 0 10px color-mix(in srgb, var(--yellow) 90%, transparent);
+  }
+  #year-label {
+    font-family: var(--font-display); font-size: 0.750rem; font-weight: 700;
+    color: var(--pink); white-space: nowrap; min-width: 130px;
+    text-shadow: 0 0 8px color-mix(in srgb, var(--pink) 80%, transparent);
+    flex: 0 0 auto; /* never shrink/squeeze under the slider */
+  }
+  .range-wrap { position: relative; flex: 1 1 160px; height: 26px; min-width: 120px; }
+
+  /* ---------- Year slider thumb tooltip ---------- */
+  #thumb-tip {
+    position: absolute; top: 30px; z-index: 1100;
+    font-family: var(--font-display); font-size: 0.688rem; font-weight: 700;
+    color: var(--bg); background: var(--yellow);
+    padding: 3px 10px; border-radius: 2px; pointer-events: none;
+    transform: translateX(-50%);
+    box-shadow: 0 0 12px color-mix(in srgb, var(--yellow) 90%, transparent);
+    opacity: 0; transition: opacity 0.12s ease;
+    white-space: nowrap;
+  }
+  #thumb-tip::after {
+    content: ""; position: absolute; bottom: 100%; left: var(--tip-arrow, 50%);
+    margin-left: -5px; border: 5px solid transparent; border-bottom-color: var(--yellow);
+  }
+  #thumb-tip.visible { opacity: 1; }
+
+  /* ---------- Buttons ---------- */
+  button, select {
+    font-family: var(--font-display);
+    background: color-mix(in srgb, var(--bg2) 88%, transparent); color: var(--cyan);
+    border: 1px solid var(--cyan);
+    border-radius: var(--radius); padding: 6px 14px; font-size: 0.625rem; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 1px; cursor: pointer;
+    clip-path: polygon(var(--clip) 0, 100% 0, 100% calc(100% - var(--clip)), calc(100% - var(--clip)) 100%, 0 100%, 0 var(--clip));
+    transition: all 0.15s ease;
+    text-shadow: 0 0 6px color-mix(in srgb, var(--cyan) 60%, transparent);
+  }
+  button:hover {
+    background: var(--cyan); color: var(--bg); text-shadow: none;
+    box-shadow: 0 0 16px color-mix(in srgb, var(--cyan) 90%, transparent);
+  }
+  button.active {
+    background: var(--pink); color: var(--bg); border-color: var(--pink); text-shadow: none;
+    box-shadow: 0 0 16px color-mix(in srgb, var(--pink) 90%, transparent);
+  }
+  #panel-close { color: var(--pink); border-color: var(--pink); text-shadow: 0 0 6px color-mix(in srgb, var(--pink) 60%, transparent); }
+  #panel-close:hover { background: var(--pink); color: var(--bg); box-shadow: 0 0 14px color-mix(in srgb, var(--pink) 90%, transparent); }
+
+  /* ---------- Legend ---------- */
+  #legend {
+    position: absolute; bottom: 12px; right: 12px; z-index: 1000;
+    background: var(--panel); border: 1px solid var(--cyan);
+    box-shadow: 0 0 14px color-mix(in srgb, var(--cyan) 35%, transparent);
+    clip-path: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
+    padding: 10px 14px; font-size: 0.750rem; backdrop-filter: blur(8px);
+  }
+  #legend h3 {
+    font-family: var(--font-display); font-size: 0.625rem; color: var(--cyan);
+    margin-bottom: 6px; text-transform: uppercase; letter-spacing: 1.5px;
+    text-shadow: 0 0 8px color-mix(in srgb, var(--cyan) 70%, transparent);
+  }
+  #legend .swatches { display: flex; gap: 2px; margin-bottom: 4px; }
+  #legend .swatches div { width: 22px; height: 12px; }
+  #legend .labels { display: flex; justify-content: space-between; color: var(--muted); }
+
+  /* ---------- Side panel (country view) ---------- */
+  #panel {
+    position: absolute; top: 56px; right: 0; bottom: 0; width: 340px; z-index: 1000;
+    background: linear-gradient(180deg, color-mix(in srgb, var(--bg2) 96%, transparent), color-mix(in srgb, var(--bg) 96%, transparent));
+    border-left: 1px solid var(--pink);
+    box-shadow: -6px 0 24px color-mix(in srgb, var(--pink) 25%, transparent);
+    transform: translateX(100%); transition: transform 0.3s ease;
+    display: flex; flex-direction: column; backdrop-filter: blur(10px);
+  }
+  #panel.open { transform: translateX(0); }
+  /* Collapsed (world view): a compact header-only box. The list is hidden
+     until the user clicks the expand button. */
+  #panel.collapsed #panel-list { display: none; }
+  #panel.collapsed {
+    bottom: auto;
+    border-bottom: 1px solid var(--pink);
+    box-shadow: -6px 0 24px color-mix(in srgb, var(--pink) 25%, transparent),
+                0 6px 24px color-mix(in srgb, var(--pink) 25%, transparent);
+  }
+  #panel.collapsed #panel-expand::after { content: " ▾"; }
+  #panel:not(.collapsed) #panel-expand::after { content: " ▴"; }
+  .panel-actions { display: flex; align-items: center; gap: 6px; }
+  #panel-head {
+    padding: 14px 16px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--pink) 12%, transparent), transparent);
+  }
+  #panel-head h2 {
+    font-family: var(--font-display); font-size: 0.938rem; font-weight: 700;
+    color: var(--yellow); text-transform: uppercase; letter-spacing: 1px;
+    text-shadow: 0 0 10px color-mix(in srgb, var(--yellow) 60%, transparent);
+  }
+  #panel-head .sub { font-size: 0.750rem; color: var(--muted); margin-top: 3px; }
+  #panel-list { overflow-y: auto; padding: 8px 0; flex: 1; }
+  #panel-list::-webkit-scrollbar { width: 8px; }
+  #panel-list::-webkit-scrollbar-track { background: var(--bg2); }
+  #panel-list::-webkit-scrollbar-thumb { background: var(--purple); }
+  .attack-item {
+    padding: 10px 16px; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); cursor: pointer;
+    border-left: 2px solid transparent; transition: all 0.12s ease;
+  }
+  .attack-item:hover {
+    background: color-mix(in srgb, var(--cyan) 7%, transparent);
+    border-left: 2px solid var(--cyan);
+  }
+  .attack-item .date {
+    font-family: var(--font-display); font-size: 0.625rem; color: var(--pink); font-weight: 700;
+    letter-spacing: 0.8px; text-shadow: 0 0 6px color-mix(in srgb, var(--pink) 60%, transparent);
+  }
+  .attack-item .loc { font-size: 0.750rem; color: var(--cyan); margin-top: 2px; }
+  .attack-item .desc { font-size: 0.750rem; margin-top: 4px; line-height: 1.45; color: var(--text); }
+  .attack-item a {
+    color: var(--cyan); text-decoration: none; font-weight: 600;
+  }
+  .attack-item a:hover { color: var(--yellow); }
+
+  /* ---------- Tooltip ---------- */
+  .map-tooltip {
+    background: color-mix(in srgb, var(--bg2) 95%, transparent); border: 1px solid var(--yellow); color: var(--text);
+    border-radius: var(--radius); padding: 6px 10px; font-size: 0.750rem; font-family: var(--font-body);
+    box-shadow: 0 0 14px color-mix(in srgb, var(--yellow) 40%, transparent), 4px 4px 12px rgba(0,0,0,0.6);
+  }
+  .map-tooltip strong {
+    color: var(--pink); font-family: var(--font-display); font-size: 0.688rem;
+    text-shadow: 0 0 6px color-mix(in srgb, var(--pink) 70%, transparent);
+  }
+
+  /* ---------- Leaflet control theme ---------- */
+  .leaflet-bar {
+    border: 1px solid var(--cyan) !important;
+    box-shadow: 0 0 12px color-mix(in srgb, var(--cyan) 40%, transparent) !important;
+  }
+  .leaflet-bar a {
+    background: color-mix(in srgb, var(--bg2) 95%, transparent) !important; color: var(--cyan) !important;
+    border-bottom: 1px solid var(--border) !important;
+  }
+  .leaflet-bar a:hover { background: var(--cyan) !important; color: var(--bg) !important; }
+  .leaflet-container { font-family: var(--font-body); background: transparent; }
+  /* Suppress the browser default focus ring on clicked map vectors. Chrome
+     draws a rectangular outline around the focused SVG path's bounding box
+     (visible after clicking a country/region), which reads as a stray border
+     around the map. Map shapes aren't keyboard-focus targets here, so hiding
+     the ring costs nothing in accessibility. */
+  .leaflet-pane svg:focus,
+  .leaflet-pane path:focus,
+  .leaflet-interactive:focus {
+    outline: none !important;
+  }
+
+  /* ---------- Pulse animations ---------- */
+  .neon-pulse { animation: cityPulse 2.2s ease-in-out infinite; }
+  @keyframes cityPulse {
+    0%, 100% { opacity: 0.35; }
+    50% { opacity: 0.05; }
+  }
+  .leaflet-interactive { filter: drop-shadow(0 0 3px color-mix(in srgb, var(--cyan) 50%, transparent)); }
+  .cities .leaflet-interactive { filter: drop-shadow(0 0 8px color-mix(in srgb, var(--pink) 90%, transparent)) drop-shadow(0 0 16px color-mix(in srgb, var(--cyan) 50%, transparent)); cursor: pointer; }
+  .cities .leaflet-interactive:hover { filter: drop-shadow(0 0 12px var(--yellow)); }
+
+  /* ---------- Synthwave grid ocean (colors via theme vars) ---------- */
+  #grid-ocean {
+    position: absolute; inset: 0; z-index: 0; pointer-events: none;
+    background-image:
+      linear-gradient(var(--grid-color) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid-color) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse 70% 55% at 50% 115%, black 0%, transparent 70%);
+    -webkit-mask-image: radial-gradient(ellipse 70% 55% at 50% 115%, black 0%, transparent 70%);
+  }
+  #horizon-glow {
+    position: absolute; left: 0; right: 0; top: 38%; height: 3px; z-index: 0; pointer-events: none;
+    background: linear-gradient(90deg, transparent, var(--horizon-color), color-mix(in srgb, var(--cyan) 60%, transparent), transparent);
+    box-shadow: 0 0 22px 4px color-mix(in srgb, var(--pink) 45%, transparent);
+    opacity: 0.35;
+  }
+
+  /* ---------- Country name labels (over choropleth) ---------- */
+  .country-label {
+    font-family: var(--font-display);
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    text-transform: uppercase;
+    pointer-events: none;
+    white-space: nowrap;
+    display: flex; align-items: center; justify-content: center;
+    transform: translate(-50%, -50%);
+  }
+  .country-label span { opacity: 0.95; }
+
+  /* ---------- Graticule labels ---------- */
+  .graticule-label {
+    font-family: var(--font-display);
+    font-size: 0.563rem;
+    letter-spacing: 0.5px;
+    pointer-events: none;
+    white-space: nowrap;
+    text-shadow: 0 0 4px color-mix(in srgb, var(--bg) 90%, transparent), 0 0 8px color-mix(in srgb, var(--bg) 90%, transparent);
+  }
+  .graticule-label span { opacity: 0.85; }
+
+  /* ======================= Accessibility ======================= */
+  /* Visible keyboard focus on all interactive elements */
+  button:focus-visible,
+  select:focus-visible,
+  input:focus-visible,
+  a:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 3px solid var(--yellow);
+    outline-offset: 2px;
+    box-shadow: 0 0 10px color-mix(in srgb, var(--yellow) 80%, transparent);
+  }
+  /* Attack list rows are keyboard-focusable */
+  .attack-item { outline: none; }
+  .attack-item:focus-visible {
+    outline: 3px solid var(--yellow); outline-offset: -3px;
+    background: color-mix(in srgb, var(--cyan) 10%, transparent);
+    border-left: 2px solid var(--yellow);
+  }
+  /* Reduced motion: disable all decorative animation */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+    .neon-pulse { display: none; }
+    body::before { animation: none !important; }
+  }
+
+  /* Touch devices: backdrop-filter blur is a major pan-jank source on mobile
+     GPUs — swap it for solid (slightly translucent) backgrounds instead.
+     Also strip the other per-frame repaint / offscreen-pass costs that make
+     panning sluggish on mobile GPUs:
+       - body::after scanline overlay with mix-blend-mode forces a full-screen
+         blend of the map every frame.
+       - filter: drop-shadow on every vector path forces an offscreen render
+         pass per path each frame.
+     Neither is essential to legibility, so both go away on coarse pointers. */
+  @media (pointer: coarse) {
+    #header, #panel, #legend { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+    body::after { content: none; }
+    .leaflet-interactive,
+    .cities .leaflet-interactive,
+    .cities .leaflet-interactive:hover { filter: none !important; }
+  }
+  /* High contrast text helpers */
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
+
+  /* ======================= Responsive / Mobile ======================= */
+  @media (max-width: 900px) {
+    /* --- Compact header: two tidy rows --- */
+    #header {
+      padding: 8px 12px;
+      gap: 8px 12px;
+    }
+    #header h1 { font-size: 0.750rem; flex: 1 1 100%; }
+    #header h1 span { display: none; } /* drop subtitle on small screens */
+    #year-filter { order: 3; flex-basis: 100%; min-width: 0; gap: 8px; }
+    #year-filter label { font-size: 0.562rem; }
+    #year-label { min-width: 96px; font-size: 0.688rem; }
+    .theme-pick { margin-left: auto; }
+    button { padding: 6px 10px; font-size: 0.562rem; }
+
+    /* --- Side panel becomes a bottom sheet --- */
+    #panel {
+      top: auto; left: 0; right: 0; bottom: 0; width: 100%;
+      max-height: 55vh; height: 55vh;
+      border-left: none; border-top: 1px solid var(--pink);
+      box-shadow: 0 -6px 24px color-mix(in srgb, var(--pink) 25%, transparent);
+      transform: translateY(100%);
+    }
+    #panel.open { transform: translateY(0); }
+    #panel-head h2 { font-size: 0.812rem; }
+    /* Collapsed world summary: compact sheet anchored at the bottom edge */
+    #panel.collapsed { bottom: 0; height: auto; max-height: none; }
+    #panel.collapsed #panel-list { display: none; }
+
+    /* --- Legend shrinks & moves above the bottom sheet --- */
+    #legend { bottom: 10px; right: 10px; padding: 7px 10px; font-size: 0.625rem; }
+    #legend .swatches div { width: 14px; height: 9px; }
+    #legend h3 { font-size: 0.500rem; }
+  }
+
+  @media (max-width: 640px) {
+    /* --- Phone: single compact control row + full-width controls --- */
+    #header { gap: 6px 8px; }
+    #header h1 { font-size: 0.688rem; letter-spacing: 0.5px; }
+    #year-filter { gap: 6px; }
+    #year-filter label { display: none; } /* icon-only row on phones */
+    #year-label { min-width: 86px; font-size: 0.625rem; }
+    #theme-select { max-width: 130px; font-size: 0.688rem; }
+    .metric-pick { order: 4; margin-left: auto; }
+    .metric-pick label { font-size: 0.562rem; }
+    #btn-all, #btn-latest { padding: 6px 8px; font-size: 0.500rem; }
+
+    /* --- Bigger touch targets for slider thumbs --- */
+    input[type="range"].yr { top: 0; height: 26px; }
+    input[type="range"].yr::-webkit-slider-thumb {
+      width: 22px; height: 22px; border-width: 3px;
+    }
+    input[type="range"].yr::-moz-range-thumb {
+      width: 18px; height: 18px; border-width: 3px;
+    }
+
+    /* --- Tooltip closer to the thumb --- */
+    #thumb-tip { top: 32px; font-size: 0.625rem; }
+
+    /* --- Panel: shorter sheet on phones so the map stays visible --- */
+    #panel { max-height: 40vh; height: 40vh; }
+    #panel-head { padding: 10px 12px; }
+    .attack-item { padding: 8px 12px; }
+
+    /* --- Legend: minimal --- */
+    #legend { padding: 5px 8px; }
+  }
+
+  /* Keep Leaflet zoom controls clear of the header overlay. The exact offset
+     is set at runtime from the header's measured height (see positionZoom). */
+  .leaflet-top.leaflet-left { margin-top: var(--zoom-offset, 10px); }
+
+  /* Touch devices: dismiss thumb tooltip on drag end */
+  @media (pointer: coarse) {
+    #thumb-tip { transition: opacity 0.25s ease; }
+  }
+</style>
+</head>
+<body>
+
+<div id="grid-ocean" aria-hidden="true"></div>
+<div id="horizon-glow" aria-hidden="true"></div>
+<div id="map" role="application"
+     aria-label="Interactive world map of physical Bitcoin attacks. Countries are colored by attacks per capita; select a country to view its region-level details in place. Use the year sliders to filter by year."></div>
+
+<!-- Screen reader announcements for filter/selection changes -->
+<div id="sr-live" class="sr-only" role="status" aria-live="polite"></div>
+
+<div id="header">
+  <h1>⚠ Bitcoin Wrench Attacks <span></span></h1>
+  <div id="year-filter">
+    <div class="range-wrap" id="range-wrap">
+      <div class="range-track" aria-hidden="true"></div>
+      <div class="range-fill" id="range-fill" aria-hidden="true"></div>
+      <input type="range" class="yr" id="yr-min" min="2014" max="2026" value="2014"
+             title="Minimum year" aria-label="Filter: minimum year">
+      <input type="range" class="yr" id="yr-max" min="2014" max="2026" value="2026"
+             title="Maximum year" aria-label="Filter: maximum year">
+      <div id="thumb-tip" aria-hidden="true"></div>
+    </div>
+    <span id="year-label">All years (2014–2026)</span>
+  </div>
+  <button id="btn-all">All years</button>
+  <button id="btn-latest">Latest year</button>
+  <div class="theme-pick">
+    <label for="theme-select">Theme</label>
+    <select id="theme-select"></select>
+  </div>
+  <div class="metric-pick">
+    <label for="metric-switch">Per capita</label>
+    <input type="checkbox" id="metric-switch" role="switch" aria-checked="true"
+           aria-label="Color countries by attacks per capita instead of total attacks" checked>
+  </div>
+  <button id="btn-world" style="display:none">← World view</button>
+</div>
+
+<div id="legend">
+  <h3>Attacks per million citizens</h3>
+  <div class="swatches" id="legend-swatches"></div>
+  <div class="labels"><span>0</span><span id="legend-max">max</span></div>
+</div>
+
+<div id="panel">
+  <div id="panel-head">
+    <div>
+      <h2 id="panel-title">Country</h2>
+      <div class="sub" id="panel-sub"></div>
+    </div>
+    <div class="panel-actions">
+      <button id="panel-expand" aria-expanded="false" aria-controls="panel-list" style="display:none">Expand</button>
+      <button id="panel-close">✕</button>
+    </div>
+  </div>
+  <div id="panel-list"></div>
+</div>
+
+<script>
+// Run after parsing completes (i.e. after deferred scripts like Leaflet have executed).
+document.addEventListener("DOMContentLoaded", function () {
+// ======================= ISO2 -> ISO3 (only countries present in the data) =======================
+const ISO2_TO_3 = {
+  AE:"ARE", AR:"ARG", AT:"AUT", AU:"AUS", BE:"BEL", BG:"BGR", BR:"BRA",
+  CA:"CAN", CN:"CHN", CO:"COL", CR:"CRI", CY:"CYP", DE:"DEU", EE:"EST", ES:"ESP", FR:"FRA",
+  GB:"GBR", GE:"GEO", GH:"GHA", HK:"HKG", ID:"IDN", IL:"ISR", IN:"IND", IS:"ISL", IT:"ITA",
+  JP:"JPN", KR:"KOR", LK:"LKA", LT:"LTU", LV:"LVA", MT:"MLT", ME:"MNE", MX:"MEX", MY:"MYS",
+  NG:"NGA", NL:"NLD", NO:"NOR", NZ:"NZL", PH:"PHL", PK:"PAK", PL:"POL", PY:"PRY", RO:"ROU",
+  RU:"RUS", SE:"SWE", SG:"SGP", TH:"THA", TR:"TUR", TT:"TTO", TW:"TWN", UA:"UKR", UG:"UGA",
+  US:"USA", VN:"VNM", ZA:"ZAF",
+};
+// Aliases used by johan/world.geo.json & some datasets for Taiwan etc.
+const NAME_FALLBACKS = {
+  TWN: ["Taiwan"], PSE: [],};
+// The johan dataset uses ISO3 in feature.id. Hong Kong & Singapore are separate features there.
+
+const YEARS = { MIN: 2014, MAX: 2026 };
+
+// ======================= Populations (millions, ~2025 estimates) =======================
+// Covers every country in the world geojson (johan/world.geo.json), not just
+// those with attacks, so tooltips and per-capita math work everywhere.
+// Entries with effectively zero population (Antarctica etc.) are omitted and
+// fall back to "population data unavailable".
+const POP_M = {
+  AFG: 42, AGO: 37, ALB: 2.8, ARE: 9.5, ARG: 46, ARM: 2.8, AUS: 26, AUT: 9.1,
+  AZE: 10.2,   BDI: 13, BEL: 11.7, BEN: 14, BFA: 24, BGD: 175, BGR: 6.4,
+  BHS: 0.41, BIH: 3.2, BLR: 9.2, BLZ: 0.42, BMU: 0.064, BOL: 12.4, BRA: 213, BRN: 0.46,
+  BTN: 0.79, BWA: 2.7, CAF: 5.7, CAN: 39, CHE: 8.9, CHL: 19.6, CHN: 1410,
+  CIV: 29, CMR: 29, "CS-KM": 1.6, COD: 106, COG: 6.1, COL: 52, CRI: 5.1, CUB: 11,
+  CYP: 1.3, CZE: 10.9, DEU: 84, DJI: 1.1, DNK: 5.9, DOM: 11.3, DZA: 46,
+  ECU: 18.1, EGY: 113, ERI: 3.7, ESP: 48, EST: 1.4, ETH: 129, FIN: 5.6,
+  FJI: 0.93, FLK: 0.0037, FRA: 66, GAB: 2.4, GBR: 68, GEO: 3.7, GHA: 34,
+  GIN: 14, GMB: 2.8, GNB: 2.1, GNQ: 1.7, GRC: 10.4, GRE: 10.4, GRL: 0.057,
+  GUF: 0.3, GTM: 18, GUY: 0.81, HKG: 7.5, HND: 10.6, HRV: 3.9, HTI: 11.7, HUN: 9.6,
+  IDN: 283, IND: 1440, IRL: 5.3, IRN: 90, IRQ: 46, ISL: 0.39, ISR: 9.8,
+  ITA: 59, JAM: 2.8, JOR: 11.3, JPN: 123, KAZ: 20, KEN: 56, KGZ: 7.1,
+  KHM: 17, KOR: 52, KWT: 4.3, LAO: 7.6, LBN: 5.4, LBR: 5.4, LBY: 7.3,
+  LKA: 23, LSO: 2.3, LTU: 2.8, LUX: 0.67, LVA: 1.9, MAR: 38, MDA: 2.5,
+  MDG: 31, MEX: 130, MKD: 1.8, MLT: 0.55, MLI: 23, MMR: 55, MNE: 0.6, MNG: 3.4,
+  MOZ: 34, MRT: 4.9, MWI: 21, MYS: 35, NAM: 2.6, NCL: 0.29, NER: 27,
+  NGA: 235, NIC: 7, NLD: 18, NOR: 5.6, NPL: 30, NZL: 5.2, OMN: 4.6,
+  PAK: 245, PAN: 4.5, PER: 34, PHL: 116, PNG: 10.3, POL: 37, PRI: 3.2,
+  PRK: 26, PRT: 10.3, PRY: 6.9, PSE: 5.4, QAT: 2.7, ROU: 19, RUS: 144,
+  RWA: 14, SAU: 33,   SDN: 50, SEN: 18, SGP: 6, SLB: 0.74, SLE: 8.8, SSD: 11,
+  SLV: 6.4, SOM: 18, SRB: 6.6, SUR: 0.62, SVK: 5.4, SVN: 2.1, SWE: 10.5,
+  SWZ: 1.2, SYR: 23, TCD: 18, TGO: 9.3, THA: 72, TJK: 10, TKM: 6.5,
+  TLS: 1.4, TTO: 1.5, TUN: 12, TUR: 86, TWN: 23, TZA: 68, UGA: 50,
+  UKR: 37, URY: 3.4, USA: 335, UZB: 36, VEN: 28, VNM: 100, VUT: 0.33,
+  YEM: 34, ZAF: 63, ZMB: 21, ZWE: 16.7,
+};
+
+// ======================= App state =======================
+let attacks = [];
+let yearMin = YEARS.MIN, yearMax = YEARS.MAX;
+let selectedCountryISO3 = null;
+let worldLayer = null;      // choropleth layer
+let counts = {};            // iso3 -> filtered attack count
+let rates = {};             // iso3 -> attacks per million citizens
+let colorMetric = "perCapita"; // "perCapita" (default) | "total"
+
+// attacks per million citizens (0 if population unknown)
+function perMillion(iso3, count) {
+  const pop = POP_M[iso3];
+  return pop ? count / pop : 0;
+}
+// max per-capita rate, EXCLUDING countries with only 1 attack so a single
+// incident in a micro-state can't dominate the scale
+function maxRate() {
+  let m = 1e-9;
+  for (const [iso3, r] of Object.entries(rates)) {
+    if ((counts[iso3] || 0) >= 2 && r > m) m = r;
+  }
+  return m;
+}
+function maxCount() {
+  return Math.max(1, ...Object.values(counts));
+}
+// The value driving a country's heat color under the current metric.
+// Countries with only 1 attack are excluded from the per-capita range and
+// pinned to the median (midpoint) ramp color instead — a single incident
+// says nothing about per-capita intensity, and micro-states would otherwise
+// dominate the scale. Returns { value } or { forcedFill } to pin a color.
+function choroValue(iso3) {
+  const c = counts[iso3] || 0;
+  if (colorMetric === "total") return { value: c };
+  if (c === 1) return { forced: true };
+  return { value: rates[iso3] || 0 };
+}
+function choroMax() {
+  return colorMetric === "total" ? maxCount() : maxRate();
+}
+// fill color for a country under the current metric (handles the 1-attack pin)
+function choroFill(iso3, max) {
+  const v = choroValue(iso3);
+  if (v.forced) {
+    // median color = midpoint of the theme ramp
+    const t = THEMES[currentThemeKey];
+    const mid = t.ramp[Math.floor(t.ramp.length / 2)];
+    const rgb = mid[1];
+    return { fill: `rgb(${rgb.join(",")})`, v: null };
+  }
+  return { fill: heatColor(v.value, max).fill, v: v.value };
+}
+
+// ======================= Init map =======================
+const map = L.map("map", { zoomControl: true, minZoom: 2, maxBounds: [[-85, -180], [85, 180]] });
+
+// Default world view: one zoom level (double-click) in from the full-globe
+// framing. We fit the full bounds (Antarctica coast clipped at the bottom),
+// then step zoom +1 while keeping the same center.
+function worldViewBounds() {
+  return L.latLngBounds([[83, -170], [-60.5, 170]]); // full frame, saved for reference
+}
+function goWorldView() {
+  const b = L.latLngBounds([[83, -170], [-60.5, 170]]);
+  const z = map.getBoundsZoom(b);
+  map.setView(b.getCenter(), z + 1, { animate: true });
+}
+goWorldView();
+map.createPane("cities");
+map.getPane("cities").style.zIndex = 450;
+// Choropleth pane: above the grid-ocean backdrop, below city circles (450).
+// Fully opaque now that the topographic basemap is gone.
+map.createPane("world-choro");
+const worldChoroPane = map.getPane("world-choro");
+worldChoroPane.style.zIndex = 401;
+worldChoroPane.style.pointerEvents = "auto";
+// Internal-details pane (states/provinces): just above the choropleth so the
+// faint lines read as texture on the country fills.
+map.createPane("details");
+const detailsPane = map.getPane("details");
+detailsPane.style.zIndex = 402;
+// pointer-events must be "auto" so the drill-in regional choropleth receives
+// hover events (region tooltips). The faint global texture layer does not
+// block the world-layer tooltips beneath — the choropleth rects don't fill
+// the whole details pane where there are no regions.
+detailsPane.style.pointerEvents = "auto";
+
+// ======================= Graticule (topographic markings) =======================
+// Latitude/longitude grid with degree labels, styled per theme.
+let graticuleLayer = null;
+
+function buildGraticule() {
+  if (graticuleLayer) { map.removeLayer(graticuleLayer); graticuleLayer = null; }
+  const style = getComputedStyle(document.documentElement);
+  const lineColor = style.getPropertyValue("--grid-color").trim() || "rgba(0,240,255,0.10)";
+  const textColor = style.getPropertyValue("--muted").trim() || "#888";
+
+  graticuleLayer = L.layerGroup().addTo(map);
+  const addLabel = (lat, lng, text) => {
+    const icon = L.divIcon({
+      className: "graticule-label",
+      html: `<span style="color:${textColor}">${text}</span>`,
+      iconSize: [0, 0],
+    });
+    L.marker([lat, lng], { icon, interactive: false }).addTo(graticuleLayer);
+  };
+
+  const step = map.getZoom() >= 5 ? 5 : (map.getZoom() >= 3 ? 10 : 20);
+  const bounds = map.getBounds();
+  // latitude lines
+  for (let lat = -80; lat <= 80; lat += step) {
+    if (lat === 0) continue; // equator drawn separately, bolder
+    L.polyline([[lat, -180], [lat, 180]], {
+      color: lineColor, weight: 0.7, opacity: 0.7, interactive: false,
+    }).addTo(graticuleLayer);
+    addLabel(lat, bounds.getWest() + 1, `${Math.abs(lat)}°${lat > 0 ? "N" : "S"}`);
+  }
+  // equator — emphasized
+  L.polyline([[0, -180], [0, 180]], {
+    color: lineColor, weight: 1.6, opacity: 0.95, interactive: false, dashArray: "8 6",
+  }).addTo(graticuleLayer);
+  addLabel(0, bounds.getWest() + 1, "0° Equator");
+
+  // longitude lines
+  const w = Math.ceil(bounds.getWest() / step) * step;
+  for (let lng = w; lng <= bounds.getEast(); lng += step) {
+    L.polyline([[-85, lng], [85, lng]], {
+      color: lineColor, weight: 0.7, opacity: 0.7, interactive: false,
+    }).addTo(graticuleLayer);
+    addLabel(bounds.getNorth() - 1, lng, `${Math.abs(lng)}°${lng > 0 ? "E" : lng < 0 ? "W" : ""}`);
+  }
+}
+
+// Rebuild the graticule + labels when view changes, debounced — on mobile the
+// rebuild on every pan stop was the main source of jank. Short delay on
+// touch devices lets the pan/zoom animation settle before we pay the cost.
+let viewRebuildTimer = 0;
+const VIEW_REBUILD_DELAY = matchMedia("(pointer: coarse)").matches ? 180 : 60;
+function scheduleViewRebuild() {
+  clearTimeout(viewRebuildTimer);
+  viewRebuildTimer = setTimeout(() => {
+    viewRebuildTimer = 0;
+    buildGraticule();
+    buildCountryLabels();
+  }, VIEW_REBUILD_DELAY);
+}
+map.on("zoomend moveend", scheduleViewRebuild);
+
+// ======================= Country-internal details =======================
+// Admin-1 boundaries (states / provinces / regions) drawn over the choropleth
+// so countries read as more than flat silhouettes, and — prominently — as
+// the selected country's region outlines on drill-down. The 110m file only
+// contains US states, so we use the 10m dataset (4.6k features, global);
+// it's large, so it loads lazily on first drill-in. The faint global texture
+// layer the function below draws is viewport-filtered and hides entirely
+// while drilled in — see buildDetails() for the perf rationale.
+let detailsData = null;          // GeoJSON FeatureCollection
+let detailsLayer = null;         // Leaflet layer group (faint global texture)
+let detailsLoading = false;
+let detailsRenderer = null;      // shared canvas renderer (perf on mobile)
+let detailsFetchPromise = null;  // in-flight fetch (prevents duplicate loads)
+
+// minified version of https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_admin_1_states_provinces.geojson
+const DETAILS_URL = "./tools/ne_10m_admin_1_states_provinces.min.json";
+
+async function loadDetails() {
+  if (detailsData || detailsLoading) return detailsFetchPromise;
+  detailsLoading = true;
+  detailsFetchPromise = (async () => {
+    try {
+      const res = await fetch(DETAILS_URL);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      detailsData = await res.json();
+      detailsLoading = false;
+      buildDetails();
+      scheduleViewRebuild();
+    } catch (e) {
+      detailsLoading = false;
+      detailsFetchPromise = null;
+      console.warn("internal details unavailable:", e.message);
+    }
+  })();
+  return detailsFetchPromise;
+}
+
+// ======================= Populated places (region populations) =======================
+// Natural Earth populated places (7.3k cities with pop_max). Summed per
+// admin-1 region, they give a per-capita denominator for region stats.
+// Loaded lazily alongside the admin-1 data (needed only on drill-in).
+let placesData = null;
+let placesFetchPromise = null;
+// Cached per-country region populations: iso3 -> { feats, pops[], total }.
+// Keyed by ISO (not feature identity) so re-filtering years / toggling metric
+// / re-drilling the same country never recomputes the point-in-polygon math.
+let regionPops = null;
+
+// minified version of https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_populated_places_simple.geojson
+const PLACES_URL = "./tools/ne_10m_populated_places_simple.min.json";
+
+async function loadPlaces() {
+  if (placesData) return placesFetchPromise;
+  placesFetchPromise = (async () => {
+    try {
+      const res = await fetch(PLACES_URL);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      placesData = await res.json();
+    } catch (e) {
+      placesFetchPromise = null;
+      console.warn("populated places unavailable:", e.message);
+    }
+  })();
+  return placesFetchPromise;
+}
+
+// Estimated population of each admin-1 region: sum of pop_max for every
+// populated place falling inside the region polygon (point-in-polygon).
+//
+// Performance: the naive version ran the full ray-cast for every region ×
+// every city (for the USA that was ~392M vertex ops / >1s on desktop, several
+// seconds frozen on a phone). Two cheap filters cut that to near-nothing:
+//   1) cities are bucketed into a lat/lng grid once, so each region only
+//      tests the handful of cells it overlaps instead of all 7,342 cities;
+//   2) each city is bbox-rejected against the region before the ray-cast.
+// Geometry coordinates are [lng, lat].
+let __placesGrid = null; // {cell, cols, rows, grid: [[lat,lon,popMax], ...] per cell}
+function buildPlacesGrid() {
+  const cell = 5, cols = Math.ceil(360 / cell), rows = Math.ceil(180 / cell);
+  const grid = new Array(cols * rows);
+  for (const p of placesData.features) {
+    const c = p.geometry && p.geometry.coordinates;
+    if (!c) continue;
+    const lon = c[0], lat = c[1];
+    const ix = Math.min(cols - 1, Math.max(0, Math.floor((lon + 180) / cell)));
+    const iy = Math.min(rows - 1, Math.max(0, Math.floor((lat + 90) / cell)));
+    const idx = iy * cols + ix;
+    (grid[idx] || (grid[idx] = [])).push([lat, lon, p.properties.pop_max || 0]);
+  }
+  return { cell, cols, rows, grid };
+}
+
+function computeRegionPops(feats) {
+  const pops = new Map();
+  if (!placesData) return pops;
+  if (!__placesGrid) __placesGrid = buildPlacesGrid();
+  const { cell, cols, rows, grid } = __placesGrid;
+  for (const f of feats) {
+    let pop = 0;
+    const bb = geomBBox(f.geometry);
+    if (bb) {
+      const ix0 = Math.max(0, Math.floor((bb.minLng + 180) / cell));
+      const ix1 = Math.min(cols - 1, Math.floor((bb.maxLng + 180) / cell));
+      const iy0 = Math.max(0, Math.floor((bb.minLat + 90) / cell));
+      const iy1 = Math.min(rows - 1, Math.floor((bb.maxLat + 90) / cell));
+      for (let iy = iy0; iy <= iy1; iy++) {
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const bucket = grid[iy * cols + ix];
+          if (!bucket) continue;
+          for (let k = 0; k < bucket.length; k++) {
+            const lat = bucket[k][0], lon = bucket[k][1];
+            if (lat >= bb.minLat && lat <= bb.maxLat && lon >= bb.minLng && lon <= bb.maxLng) {
+              window.__pipN = (window.__pipN || 0) + 1;
+              const __p0 = performance.now();
+              if (pointInGeometry(lat, lon, f.geometry)) pop += bucket[k][2];
+              window.__pipMs = (window.__pipMs || 0) + (performance.now() - __p0);
+            }
+          }
+        }
+      }
+    }
+    pops.set(f, pop);
+  }
+  // Return aligned parallel arrays so callers can cache and index by feature
+  // position rather than feature identity.
+  return { feats: feats.slice(), pops: feats.map(f => pops.get(f)) };
+}
+
+function buildDetails() {
+  if (detailsLayer) { map.removeLayer(detailsLayer); detailsLayer = null; }
+  // No eager fetch here: the 10m admin-1 file is ~40MB, so it's only
+  // downloaded on first drill-in (via showRegionOutlines). If it happens
+  // to be loaded, draw the faint global texture as before.
+  if (!detailsData) return;
+
+  const style = getComputedStyle(document.documentElement);
+  // derive a faint line color from the theme: muted grid color
+  const lineColor = style.getPropertyValue("--grid-color").trim() || "rgba(0,240,255,0.10)";
+
+  if (!detailsRenderer) {
+    detailsRenderer = L.canvas({ padding: 0.5 });
+  }
+
+  // Perf: previously this drew ALL ~4,600 admin-1 features (~1.29M vertices)
+  // onto a single canvas, which meant every pan/zoom frame re-stroked 1.29M
+  // segments — the main source of mobile pan jank. Two changes fix that:
+  //   1) while a country is drilled in, the faint global texture is fully
+  //      hidden behind the country's opaque region choropleth, so draw nothing;
+  //   2) in world view, only draw the features whose bbox intersects the
+  //      current viewport instead of the whole planet. The layer is rebuilt
+  //      on the debounced view-rebuild (scheduleViewRebuild) so the viewport
+  //      filter stays current while panning.
+  let feats = [];
+  if (!selectedCountryISO3) {
+    const pad = 15; // degrees of slack so lines near the edge don't pop in/out
+    const b = map.getBounds().pad(0);
+    const minLat = b.getSouth() - pad, maxLat = b.getNorth() + pad;
+    const minLng = b.getWest() - pad, maxLng = b.getEast() + pad;
+    feats = detailsData.features.filter(f => {
+      // Precomputed-per-call bbox is cheaper than re-stroking every vertex;
+      // details features are static, so a bbox here is a tiny fixed cost.
+      const bb = f.__bbox || (f.__bbox = geomBBox(f.geometry));
+      return bb && bb.maxLat >= minLat && bb.minLat <= maxLat &&
+             bb.maxLng >= minLng && bb.minLng <= maxLng;
+    });
+  }
+
+  if (!feats.length) return; // nothing in view, or drilled in (texture hidden)
+  detailsLayer = L.geoJSON({ type: "FeatureCollection", features: feats }, {
+    pane: "details",
+    renderer: detailsRenderer,
+    style: {
+      color: lineColor,
+      weight: 0.6,
+      opacity: 0.5,
+      fill: false,
+      interactive: false,
+    },
+  });
+  detailsLayer.addTo(map);
+  // No re-trigger of showRegionOutlines here — the awaiting showRegionOutlines
+  // (which is what initiated loadDetails) continues drawing once its await
+  // resolves. Re-triggering here would double-render the region layers.
+}
+
+// ======================= Selected-country admin-1 regions =======================
+// On drill-down, each state/province of the selected country is colored by
+// its relative number of attacks (theme gradient), with region borders drawn
+// prominently. Uses the same Natural Earth admin-1 data as buildDetails().
+let regionOutlineLayer = null; // region choropleth layer for the zoomed country
+let regionEdgeLayer = null;   // internal region border lines (no country outline)
+let regionOutlineRenderer = null; // tracked so hideRegionOutlines can remove its <svg> DOM node
+let regionEdgeRenderer = null;
+
+// ISO3 -> display name from the loaded world geojson (matches the choropleth
+// tooltips), with fallbacks for names the datasets disagree on.
+function countryName(iso3) {
+  if (window.worldData) {
+    const f = window.worldData.features.find(f => f.id === iso3);
+    if (f) return f.properties.name || iso3;
+  }
+  return (NAME_FALLBACKS[iso3] && NAME_FALLBACKS[iso3][0]) || iso3;
+}
+
+// All admin-1 features belonging to the given country (ISO3), matching the
+// dataset's naming quirks (e.g. admin "Hong Kong S.A.R.").
+function regionFeatures(iso3) {
+  if (!detailsData) return [];
+  const name = countryName(iso3);
+  return detailsData.features.filter(f =>
+    f.properties && (
+      f.properties.admin === name ||
+      f.properties.admin === name + " S.A.R." ||
+      f.properties.geonunit === name || f.properties.geonunit === name + " S.A.R."
+    )
+  );
+}
+
+// --- point-in-polygon (GeoJSON: coordinates are [lng, lat]) ---
+function pointInRing(lat, lng, ring) {
+  let inside = false;
+  const x = lng, y = lat;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0], yi = ring[i][1];
+    const xj = ring[j][0], yj = ring[j][1];
+    if ((yi > y) !== (yj > y)) {
+      const xint = (xj - xi) * (y - yi) / (yj - yi) + xi;
+      if (x < xint) inside = !inside;
+    }
+  }
+  return inside;
+}
+function pointInGeometry(lat, lng, geom) {
+  if (!geom) return false;
+  const polys = geom.type === "Polygon" ? [geom.coordinates]
+    : geom.type === "MultiPolygon" ? geom.coordinates : [];
+  for (const poly of polys) {
+    if (pointInRing(lat, lng, poly[0])) {
+      if (!poly.slice(1).some(hole => pointInRing(lat, lng, hole))) return true;
+    }
+  }
+  return false;
+}
+
+// Bounding box {minLat,maxLat,minLng,maxLng} of a GeoJSON geometry, or null.
+// Used to cheap-reject the ray-cast point-in-polygon above: a point outside a
+// polygon's bbox can't be inside it, so we skip the expensive scan entirely.
+function geomBBox(geom) {
+  if (!geom) return null;
+  const polys = geom.type === "Polygon" ? [geom.coordinates]
+    : geom.type === "MultiPolygon" ? geom.coordinates : [];
+  let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+  let any = false;
+  for (const poly of polys) {
+    for (let i = 0; i < poly.length; i++) {
+      const ring = poly[i];
+      for (let j = 0; j < ring.length; j++) {
+        const lng = ring[j][0], lat = ring[j][1];
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+        if (lng < minLng) minLng = lng;
+        if (lng > maxLng) maxLng = lng;
+        any = true;
+      }
+    }
+  }
+  return any ? { minLat, maxLat, minLng, maxLng } : null;
+}
+
+// Build the region choropleth for the zoomed-in country: assign each
+// geocoded attack in the country to its admin-1 region via point-in-polygon,
+// then color regions on the theme gradient — total attacks or per-capita,
+// matching the global metric toggle. Tooltips show per-region stats;
+// clicking a region lists its attacks in the side panel.
+async function showRegionOutlines(iso3) {
+  hideRegionOutlines();
+  if (!iso3) return;
+  if (!detailsData) {
+    // fetch on demand; draw once available
+    await loadDetails();
+    if (selectedCountryISO3 !== iso3 || !detailsData) return;
+  }
+  if (!placesData) {
+    // region populations (for per-capita mode) — non-blocking fallback ok
+    await loadPlaces();
+  }
+  const feats = regionFeatures(iso3);
+  if (!feats.length) return;
+
+  // Assign each geocoded attack to its admin-1 region. Precompute each
+  // region's bbox once and cheap-reject before the ray-cast: turns an
+  // attacks × regions × full-polygon scan into a near-bbox-only check.
+  const regionAttacks = new Map(); // feature -> [attack, ...]
+  const inCountry = filteredAttacks().filter(a => a.iso3 === iso3);
+  const featsBbox = feats.map(f => [f, geomBBox(f.geometry)]);
+  for (const f of feats) regionAttacks.set(f, []);
+  for (const a of inCountry) {
+    if (a.lat === null || a.lng === null) continue;
+    for (const [f, bb] of featsBbox) {
+      if (bb && a.lat >= bb.minLat && a.lat <= bb.maxLat && a.lng >= bb.minLng && a.lng <= bb.maxLng &&
+          pointInGeometry(a.lat, a.lng, f.geometry)) {
+        regionAttacks.get(f).push(a);
+        break;
+      }
+    }
+  }
+
+  // Region populations (millions) for per-capita mode. Zero-attack regions
+  // are excluded from the scale; 1-attack regions follow the same
+  // "pin to median color" rule as the country choropleth. Computed once per
+  // country and cached — re-filtering years or toggling the metric must not
+  // redo the point-in-polygon math.
+  if (!regionPops || regionPops.iso !== iso3) {
+    const rp = computeRegionPops(feats);
+    let pops = rp.pops;
+    const nationalPop = (POP_M[iso3] || 0) * 1e6;
+    if (nationalPop > 0) {
+      const citySum = pops.reduce((s, x) => s + x, 0);
+      if (citySum > 0) {
+        // Natural Earth lists major cities only, so raw point-sums undercount
+        // the national population; scale each region's share up to the known
+        // national total so per-capita rates are comparable to the map's.
+        const k = nationalPop / citySum;
+        pops = pops.map(p => p * k);
+      } else {
+        // No city points landed inside (small/island nation): fall back to an
+        // even split of the national population across its regions.
+        pops = feats.map(() => nationalPop / feats.length);
+      }
+    }
+    regionPops = { iso: iso3, feats: rp.feats, pops };
+  }
+  const regionPopMap = new Map();
+  feats.forEach((f, i) => regionPopMap.set(f, regionPops.pops[i] || 0));
+  const regionValue = f => {
+    const c = regionAttacks.get(f).length;
+    if (colorMetric === "total") return { value: c };
+    if (c === 1) return { forced: true };
+    const pop = regionPopMap.get(f) || 0;
+    return { value: pop ? c / pop : 0 };
+  };
+  let maxRegion = 1e-9;
+  for (const f of feats) {
+    const v = regionValue(f);
+    if (!v.forced && regionAttacks.get(f).length >= 2) maxRegion = Math.max(maxRegion, v.value);
+  }
+  const mid = THEMES[currentThemeKey].ramp[Math.floor(THEMES[currentThemeKey].ramp.length / 2)];
+  const midFill = `rgb(${mid[1].join(",")})`;
+
+  // Match the country exterior border color (theme border, e.g. neon cyan),
+  // not the faint CSS --border var — region borders must read clearly.
+  const borderColor = THEMES[currentThemeKey].border;
+
+  // ---- Internal region borders only (no outline around the whole country) ----
+  // Stroking every region polygon would also trace the country's exterior
+  // perimeter brightly. Instead: count each boundary segment across all
+  // region rings — segments shared by two regions are internal borders and
+  // get drawn; segments appearing once form the country outline and are
+  // skipped. (Coordinates quantized to ~1e-5° for exact matching.)
+  const segs = new Map(); // key -> { a, b, n }
+  for (const f of feats) {
+    const polys = f.geometry.type === "Polygon" ? [f.geometry.coordinates]
+      : f.geometry.type === "MultiPolygon" ? f.geometry.coordinates : [];
+    for (const poly of polys) {
+      const ring = poly[0]; // outer boundary
+      for (let i = 0; i < ring.length - 1; i++) {
+        const p = ring[i], q = ring[i + 1];
+        const ka = p[0].toFixed(5) + "," + p[1].toFixed(5);
+        const kb = q[0].toFixed(5) + "," + q[1].toFixed(5);
+        const key = ka < kb ? ka + "|" + kb : kb + "|" + ka;
+        const rec = segs.get(key) || { a: [p[0], p[1]], b: [q[0], q[1]], n: 0 };
+        rec.n++;
+        segs.set(key, rec);
+      }
+    }
+  }
+  const internalEdges = [];
+  for (const rec of segs.values()) {
+    if (rec.n >= 2) internalEdges.push([rec.a, rec.b]); // [lng, lat] pairs
+  }
+  // convert to Leaflet [lat, lng]
+  const edgeLines = internalEdges.map(([a, b]) => [[a[1], a[0]], [b[1], b[0]]]);
+
+  // The pane must be set on the RENDERER (L.svg ignores the layer's pane
+  // option); otherwise region paths land in overlayPane (z 400) underneath
+  // the world-choro pane (z 401) and never receive hover/click events.
+  // We keep a reference to the renderer only so hideRegionOutlines can drop
+  // it cleanly with its layer (no manual DOM surgery).
+  regionOutlineRenderer = L.svg({ padding: 0.5, pane: "details" });
+  regionOutlineLayer = L.geoJSON({ type: "FeatureCollection", features: feats }, {
+    pane: "details",
+    // NOTE: don't reuse the canvas detailsRenderer here — canvas-rendered
+    // layers don't get reliable hover/mouse events (needed for tooltips).
+    renderer: regionOutlineRenderer,
+    style: feature => {
+      const v = regionValue(feature);
+      const fill = v.forced ? midFill : heatColor(v.value, maxRegion).fill;
+      // Country-specific heatmap: opaque fills so the region gradient fully
+      // replaces the global country color inside the zoomed country. Regions
+      // with no data use the theme's "empty" color (still fully opaque).
+      const hasData = regionAttacks.get(feature).length > 0;
+      return {
+        stroke: false, // borders drawn separately (internal edges only)
+        fillColor: hasData ? fill : THEMES[currentThemeKey].empty,
+        fillOpacity: 1,
+      };
+    },
+    onEachFeature: (feature, layer) => {
+      const items = regionAttacks.get(feature);
+      const c = items.length;
+      const name = feature.properties.name || feature.properties.gn_name || "Region";
+      const popM = (regionPopMap.get(feature) || 0) / 1e6;
+      layer.bindTooltip(
+        `<strong>${name}</strong><br>${c} attack${c === 1 ? "" : "s"} total` +
+        (popM > 0 ? `<br>${(c / popM).toFixed(2)} per million citizens` : ""),
+        { className: "map-tooltip", sticky: true }
+      );
+      layer.on("mouseover", () => layer.setStyle({ fillOpacity: 0.8 }));
+      layer.on("mouseout", () => layer.setStyle({ fillOpacity: 1 }));
+      // Click: list this region's attacks in the side panel — always
+      // re-opens the panel even if the user closed it with ✕.
+      layer.on("click", () => {
+        if (c) {
+          panelCountryClosed = false;
+          openPanel(`${name}`, items);
+        }
+      });
+    },
+  });
+  regionOutlineLayer.addTo(map);
+
+  // internal region borders, drawn on top of the fills. Non-interactive so
+  // hover passes through to the region fills below.
+  regionEdgeRenderer = L.svg({ padding: 0.5, pane: "details" });
+  regionEdgeLayer = L.polyline(edgeLines, {
+    pane: "details",
+    renderer: regionEdgeRenderer,
+    color: borderColor,
+    weight: 2.5,
+    opacity: 1,
+    interactive: false,
+  }).addTo(map);
+}
+
+function hideRegionOutlines() {
+  // Remove the layers and drop our renderer references, letting Leaflet own
+  // the renderer <svg> lifecycle. Previously we manually reached into each
+  // renderer's _container and .remove()d its <svg> element to work around
+  // orphaned fills — but mutating the renderer's DOM behind Leaflet's back
+  // races its own ref-counted cleanup and could leave the next drill-in's
+  // fill <svg> detached (a blank country, edges only). Removing the layers
+  // and nulling the references is the correct, race-free teardown: the
+  // renderers are dropped with their layers and rebuilt fresh on drill-in.
+  if (regionOutlineLayer) { map.removeLayer(regionOutlineLayer); regionOutlineLayer = null; }
+  if (regionEdgeLayer) { map.removeLayer(regionEdgeLayer); regionEdgeLayer = null; }
+  regionOutlineRenderer = null;
+  regionEdgeRenderer = null;
+}
+
+// ======================= Country name labels (legibility-aware) =======================
+// Draw each country's name at its polygon centroid, on top of the choropleth.
+// Text color adapts to the underlying heat color: bright fills (high attack
+// counts -> yellows/neons) get DARK text; dark fills get bright theme text.
+let countryLabelLayer = null;
+
+function relLuminance(rgbStr) {
+  // parse "rgb(r, g, b)" or "#rrggbb" -> 0..1 relative luminance (WCAG)
+  let m = rgbStr.match(/\d+/g);
+  if (!m) return 0;
+  const [r, g, b] = m.slice(0, 3).map(Number);
+  const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+
+// Largest contiguous land mass: for MultiPolygons, the ring with the greatest
+// planar area (shoelace). Returns { ring, area } or null.
+function largestRing(geometry) {
+  if (!geometry) return null;
+  const ringArea = ring => {
+    let a = 0;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      a += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+    }
+    return Math.abs(a / 2);
+  };
+  const polys = geometry.type === "Polygon" ? [geometry.coordinates]
+    : geometry.type === "MultiPolygon" ? geometry.coordinates : [];
+  let best = null;
+  for (const poly of polys) {
+    const ring = poly[0]; // outer boundary; interior rings are holes
+    const a = ringArea(ring);
+    if (!best || a > best.area) best = { ring, area: a };
+  }
+  return best;
+}
+
+// Planar centroid of a ring (position inside the largest land mass).
+function ringCentroid(ring) {
+  let x = 0, y = 0, a = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const f = ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+    a += f; x += (ring[j][0] + ring[i][0]) * f; y += (ring[j][1] + ring[i][1]) * f;
+  }
+  a *= 0.5;
+  if (!a) { // degenerate ring: average of vertices
+    const n = ring.length || 1;
+    return ring.reduce((p, c) => [p[0] + c[0] / n, p[1] + c[1] / n], [0, 0]);
+  }
+  return [x / (6 * a), y / (6 * a)];
+}
+
+function buildCountryLabels() {
+  if (countryLabelLayer) { map.removeLayer(countryLabelLayer); countryLabelLayer = null; }
+  if (!window.worldData) return;
+  const max = choroMax();
+  const style = getComputedStyle(document.documentElement);
+  const brightText = style.getPropertyValue("--text").trim() || "#fff";
+  const darkText = "#0a0618";
+  const strokeLight = style.getPropertyValue("--bg").trim() || "#000";
+
+  countryLabelLayer = L.layerGroup().addTo(map);
+  for (const f of window.worldData.features) {
+    const c = counts[f.id] || 0;
+    const name = f.properties.name || f.id;
+
+    // anchor inside the largest contiguous land mass, not the bbox center
+    // (bbox centers drop labels into the ocean for the USA, Indonesia, etc.)
+    const lm = largestRing(f.geometry);
+    if (!lm) continue;
+    const center = ringCentroid(lm.ring);
+
+    const lmBounds = L.latLngBounds(lm.ring.map(p => [p[1], p[0]]));
+    // skip countries entirely outside the current view
+    if (!map.getBounds().intersects(lmBounds)) continue;
+
+    // Render only when zoomed in far enough that the name FITS inside the
+    // country's borders: measure the land mass in screen pixels and compare
+    // against the estimated label box.
+    const zoom = map.getZoom();
+    const sw = map.latLngToContainerPoint(lmBounds.getSouthWest());
+    const ne = map.latLngToContainerPoint(lmBounds.getNorthEast());
+    const wPx = Math.abs(ne.x - sw.x), hPx = Math.abs(sw.y - ne.y);
+    if (wPx < 4 || hPx < 4) continue;
+
+    const area = lm.area;
+    let fs = Math.min(18, Math.max(9, Math.sqrt(area) * (zoom * 0.9 + 2)));
+    // estimated label pixel size (~0.55em average glyph advance for the display font)
+    let textW = name.length * fs * 0.55;
+    let textH = fs * 1.3;
+    if (textW > wPx * 0.9 || textH > hPx * 0.9) continue; // doesn't fit inside borders
+
+    // pick text color by the fill's luminance
+    const fill = choroFill(f.id, max).fill;
+    const lum = relLuminance(fill);
+    const useDark = lum > 0.35;
+    const color = useDark ? darkText : brightText;
+    const halo = useDark ? "rgba(255,255,255,0.55)" : strokeLight;
+
+    const icon = L.divIcon({
+      className: "country-label",
+      html: `<span style="color:${color};text-shadow:0 0 3px ${halo},0 0 6px ${halo},0 1px 2px ${halo};font-size:${fs.toFixed(0)}px">${escapeHtml(name)}</span>`,
+      iconSize: [0, 0],
+    });
+    L.marker([center[1], center[0]], { icon, interactive: false, pane: "cities", keyboard: false }).addTo(countryLabelLayer);
+  }
+}
+
+// ======================= Load data =======================
+async function loadAll() {
+  // Attack data lives in attacks.json next to this file.
+  // (Same-origin fetch: serve over HTTP, e.g. `python3 -m http.server`)
+  const [attackRes, worldRes] = await Promise.all([
+    fetch("attacks.json"),
+    fetch("https://raw.githubusercontent.com/johan/world.geo.json/master/countries.geo.json"), // preloaded in <head> to break the network chain
+  ]);
+  if (!attackRes.ok) throw new Error(`Failed to load attacks.json (HTTP ${attackRes.status})`);
+  attacks = await attackRes.json();
+  // normalize country code -> ISO3
+  for (const a of attacks) {
+    a.iso3 = ISO2_TO_3[a.country_code] || null;
+  }
+  const world = await worldRes.json();
+  // Hong Kong may be missing from johan dataset; provide a minimal polygon so it's clickable.
+  const haveIds = new Set(world.features.map(f => f.id));
+  if (!haveIds.has("HKG")) {
+    world.features.push({
+      type: "Feature", id: "HKG", properties: { name: "Hong Kong" },
+      geometry: { type: "Polygon", coordinates: [[
+        [113.83, 22.15], [114.41, 22.15], [114.41, 22.57], [113.83, 22.57], [113.83, 22.15]
+      ]] }
+    });
+  }
+  if (!haveIds.has("SGP")) {
+    world.features.push({
+      type: "Feature", id: "SGP", properties: { name: "Singapore" },
+      geometry: { type: "Polygon", coordinates: [[
+        [103.62, 1.15], [104.05, 1.15], [104.05, 1.47], [103.62, 1.47], [103.62, 1.15]
+      ]] }
+    });
+  }
+  window.worldData = world;
+  rebuild();
+}
+
+// ======================= Accessibility helpers =======================
+const srLive = document.getElementById("sr-live");
+
+function announce(message) {
+  if (!srLive) return;
+  srLive.textContent = "";
+  // slight delay ensures screen readers re-announce changed content
+  setTimeout(() => { srLive.textContent = message; }, 50);
+}
+
+function announceFilterState() {
+  const shown = filteredAttacks();
+  const countries = new Set(shown.map(a => a.iso3).filter(Boolean));
+  announce(
+    `Showing ${shown.length} attacks across ${countries.size} countries, ` +
+    (yearMin === yearMax ? `year ${yearMin}.` : `years ${yearMin} to ${yearMax}.`)
+  );
+}
+
+function announceCountry(iso3, name, count) {
+  announce(`${name} selected: ${count} attacks. Attack details listed in the side panel.`);
+}
+
+// ======================= Filtering =======================
+function filteredAttacks() {
+  return attacks.filter(a => a.date.year !== null && a.date.year >= yearMin && a.date.year <= yearMax);
+}
+
+function computeCounts() {
+  counts = {};
+  rates = {};
+  for (const a of filteredAttacks()) {
+    if (!a.iso3) continue;
+    counts[a.iso3] = (counts[a.iso3] || 0) + 1;
+  }
+  for (const iso3 of Object.keys(counts)) rates[iso3] = perMillion(iso3, counts[iso3]);
+}
+
+// ======================= Themes =======================
+// Each theme: css vars + heat ramp (array of [t, [r,g,b]]) + flags.
+const THEMES = {
+  cyberpunk: {
+    name: "Cyberpunk Neon",
+    vars: {
+      "--bg": "#05010d", "--bg2": "#0a0618", "--panel": "rgba(5, 1, 13, 0.88)",
+      "--border": "#2b1b4d", "--text": "#eae6ff", "--muted": "#b8b3d0",
+      "--pink": "#ff2ec4", "--cyan": "#00f0ff", "--yellow": "#ffe600", "--purple": "#9d4edd",
+      "--glow1": "rgba(255, 46, 196, 0.18)", "--glow2": "rgba(0, 240, 255, 0.14)",
+      "--glow3": "rgba(157, 78, 221, 0.18)",
+      "--grid-color": "rgba(0, 240, 255, 0.10)", "--horizon-color": "rgba(255, 46, 196, 0.6)",
+      "--scanline-opacity": "0.35",
+      "--font-display": '"Orbitron", sans-serif', "--font-body": '"Rajdhani", sans-serif',
+      "--clip": "8px", "--radius": "0",
+    },
+    ramp: [
+      [0.00, [30, 60, 255]],   // electric blue
+      [0.25, [0, 240, 255]],   // neon cyan
+      [0.50, [57, 255, 20]],   // neon green
+      [0.75, [255, 46, 196]],  // hot magenta
+      [1.00, [255, 230, 0]],   // warning yellow
+    ],
+    border: "#00f0ff", dim: "#3a2a5f", empty: "#120a26",
+  },
+  synthwave: {
+    name: "Synthwave Sunset",
+    vars: {
+      "--bg": "#1a0b2e", "--bg2": "#2d1b4e", "--panel": "rgba(26, 11, 46, 0.9)",
+      "--border": "#4a2b73", "--text": "#ffe9f7", "--muted": "#b58fc9",
+      "--pink": "#ff6ec7", "--cyan": "#7df9ff", "--yellow": "#ffb347", "--purple": "#c77dff",
+      "--glow1": "rgba(255, 110, 199, 0.22)", "--glow2": "rgba(125, 249, 255, 0.15)",
+      "--glow3": "rgba(199, 125, 255, 0.20)",
+      "--grid-color": "rgba(255, 110, 199, 0.10)", "--horizon-color": "rgba(255, 179, 71, 0.7)",
+      "--scanline-opacity": "0.25",
+      "--font-display": '"Orbitron", sans-serif', "--font-body": '"Rajdhani", sans-serif',
+      "--clip": "8px", "--radius": "0",
+    },
+    ramp: [
+      // red reserved for the highest band; yellow below it, orange below that
+      [0.00, [76, 0, 153]], [0.35, [255, 179, 71]], [0.65, [255, 238, 147]],
+      [0.85, [255, 255, 255]], [1.00, [199, 0, 57]],
+    ],
+    border: "#7df9ff", dim: "#4a2b73", empty: "#241441",
+  },
+  matrix: {
+    name: "Matrix Green",
+    vars: {
+      "--bg": "#000500", "--bg2": "#021200", "--panel": "rgba(0, 5, 0, 0.9)",
+      "--border": "#0d3d0d", "--text": "#c8ffc8", "--muted": "#4e8f4e",
+      "--pink": "#00ff41", "--cyan": "#00ff41", "--yellow": "#aaff00", "--purple": "#00b32d",
+      "--glow1": "rgba(0, 255, 65, 0.15)", "--glow2": "rgba(0, 255, 65, 0.10)",
+      "--glow3": "rgba(0, 179, 45, 0.12)",
+      "--grid-color": "rgba(0, 255, 65, 0.08)", "--horizon-color": "rgba(0, 255, 65, 0.5)",
+      "--scanline-opacity": "0.45",
+      "--font-display": '"Orbitron", sans-serif', "--font-body": '"Rajdhani", sans-serif',
+      "--clip": "0px", "--radius": "0",
+    },
+    ramp: [
+      [0.00, [2, 35, 10]], [0.35, [8, 92, 24]], [0.60, [30, 160, 48]],
+      [0.85, [110, 255, 130]], [1.00, [220, 255, 220]],
+    ],
+    border: "#00ff41", dim: "#0d3d0d", empty: "#020c02",
+  },
+  bladerunner: {
+    name: "Blade Runner 2049",
+    vars: {
+      "--bg": "#0d0f14", "--bg2": "#1a1d26", "--panel": "rgba(13, 15, 20, 0.9)",
+      "--border": "#3a3f4d", "--text": "#e8dcd0", "--muted": "#8a8577",
+      "--pink": "#ff9a3c", "--cyan": "#d23669", "--yellow": "#ffc78f", "--purple": "#6b4f8a",
+      "--glow1": "rgba(255, 154, 60, 0.16)", "--glow2": "rgba(210, 54, 105, 0.13)",
+      "--glow3": "rgba(107, 79, 138, 0.15)",
+      "--grid-color": "rgba(255, 154, 60, 0.07)", "--horizon-color": "rgba(255, 154, 60, 0.5)",
+      "--scanline-opacity": "0.3",
+      "--font-display": '"Orbitron", sans-serif', "--font-body": '"Rajdhani", sans-serif',
+      "--clip": "6px", "--radius": "0",
+    },
+    ramp: [
+      // red reserved for the highest band; yellow below it, orange below that
+      [0.00, [43, 48, 58]], [0.35, [107, 79, 138]], [0.65, [255, 154, 60]],
+      [0.85, [255, 199, 143]], [1.00, [210, 54, 105]],
+    ],
+    border: "#ffc78f", dim: "#3a3f4d", empty: "#16181f",
+  },
+  vaporwave: {
+    name: "Vaporwave Pastel",
+    vars: {
+      "--bg": "#1e1b3a", "--bg2": "#2f2a52", "--panel": "rgba(30, 27, 58, 0.9)",
+      "--border": "#57537a", "--text": "#f3efff", "--muted": "#a7a3c9",
+      "--pink": "#ff9ff3", "--cyan": "#a8e6cf", "--yellow": "#fff5a2", "--purple": "#c3aed6",
+      "--glow1": "rgba(255, 159, 243, 0.18)", "--glow2": "rgba(168, 230, 207, 0.14)",
+      "--glow3": "rgba(195, 174, 214, 0.16)",
+      "--grid-color": "rgba(255, 159, 243, 0.09)", "--horizon-color": "rgba(255, 159, 243, 0.5)",
+      "--scanline-opacity": "0.18",
+      "--font-display": '"Orbitron", sans-serif', "--font-body": '"Rajdhani", sans-serif',
+      "--clip": "12px", "--radius": "0",
+    },
+    ramp: [
+      [0.00, [82, 77, 140]], [0.35, [150, 130, 200]], [0.65, [255, 159, 243]],
+      [0.85, [255, 245, 162]], [1.00, [255, 255, 255]],
+    ],
+    border: "#a8e6cf", dim: "#57537a", empty: "#282348",
+  },
+  outrun: {
+    name: "Purple Rain",
+    vars: {
+      "--bg": "#0b0217", "--bg2": "#180a2e", "--panel": "rgba(11, 2, 23, 0.9)",
+      "--border": "#3d1f66", "--text": "#e8dcff", "--muted": "#9d86c4",
+      "--pink": "#b967ff", "--cyan": "#ff71ce", "--yellow": "#01cdfe", "--purple": "#05ffa1",
+      "--glow1": "rgba(185, 103, 255, 0.20)", "--glow2": "rgba(1, 205, 254, 0.12)",
+      "--glow3": "rgba(5, 255, 161, 0.10)",
+      "--grid-color": "rgba(185, 103, 255, 0.10)", "--horizon-color": "rgba(255, 113, 206, 0.6)",
+      "--scanline-opacity": "0.3",
+      "--font-display": '"Orbitron", sans-serif', "--font-body": '"Rajdhani", sans-serif',
+      "--clip": "8px", "--radius": "0",
+    },
+    ramp: [
+      [0.00, [40, 16, 80]], [0.35, [110, 45, 180]], [0.65, [185, 103, 255]],
+      [0.85, [255, 113, 206]], [1.00, [5, 255, 161]],
+    ],
+    border: "#01cdfe", dim: "#3d1f66", empty: "#160a28",
+  },
+  miami: {
+    name: "Miami Vice",
+    vars: {
+      "--bg": "#141a2e", "--bg2": "#1e2a48", "--panel": "rgba(20, 26, 46, 0.9)",
+      "--border": "#2e3f66", "--text": "#eef4ff", "--muted": "#7f96c4",
+      "--pink": "#ff4fa3", "--cyan": "#38f4d8", "--yellow": "#ffd166", "--purple": "#7b6cf6",
+      "--glow1": "rgba(255, 79, 163, 0.16)", "--glow2": "rgba(56, 244, 216, 0.12)",
+      "--glow3": "rgba(123, 108, 246, 0.14)",
+      "--grid-color": "rgba(56, 244, 216, 0.08)", "--horizon-color": "rgba(255, 79, 163, 0.5)",
+      "--scanline-opacity": "0.15",
+      "--font-display": '"Orbitron", sans-serif', "--font-body": '"Rajdhani", sans-serif',
+      "--clip": "8px", "--radius": "0",
+    },
+    ramp: [
+      [0.00, [46, 62, 105]], [0.35, [123, 108, 246]], [0.65, [255, 79, 163]],
+      [0.85, [255, 209, 102]], [1.00, [255, 255, 255]],
+    ],
+    border: "#38f4d8", dim: "#2e3f66", empty: "#1a2440",
+  },
+  tokyo: {
+    name: "Tokyo Night",
+    vars: {
+      "--bg": "#0f1117", "--bg2": "#171a23", "--panel": "rgba(15, 17, 23, 0.9)",
+      "--border": "#2d3142", "--text": "#e6edf3", "--muted": "#8892b0",
+      "--pink": "#ff5c8a", "--cyan": "#64ffda", "--yellow": "#ffd43b", "--purple": "#7c6ff0",
+      "--glow1": "rgba(255, 92, 138, 0.15)", "--glow2": "rgba(100, 255, 218, 0.10)",
+      "--glow3": "rgba(124, 111, 240, 0.13)",
+      "--grid-color": "rgba(100, 255, 218, 0.06)", "--horizon-color": "rgba(255, 92, 138, 0.5)",
+      "--scanline-opacity": "0.08",
+      "--font-display": '"Orbitron", sans-serif', "--font-body": '"Rajdhani", sans-serif',
+      "--clip": "6px", "--radius": "0",
+    },
+    ramp: [
+      [0.00, [35, 42, 62]], [0.35, [124, 111, 240]], [0.65, [255, 92, 138]],
+      [0.85, [255, 212, 59]], [1.00, [255, 255, 255]],
+    ],
+    border: "#64ffda", dim: "#2d3142", empty: "#16181f",
+  },
+  goldrush: {
+    name: "Bitcoin Orange",
+    vars: {
+      "--bg": "#0e0a02", "--bg2": "#1a1408", "--panel": "rgba(14, 10, 2, 0.9)",
+      "--border": "#3d2e14", "--text": "#fff6df", "--muted": "#a8905c",
+      "--pink": "#f7931a", "--cyan": "#ffd700", "--yellow": "#ffb347", "--purple": "#c98a2d",
+      "--glow1": "rgba(247, 147, 26, 0.18)", "--glow2": "rgba(255, 215, 0, 0.12)",
+      "--glow3": "rgba(201, 138, 45, 0.14)",
+      "--grid-color": "rgba(255, 215, 0, 0.07)", "--horizon-color": "rgba(247, 147, 26, 0.5)",
+      "--scanline-opacity": "0.1",
+      "--font-display": '"Orbitron", sans-serif', "--font-body": '"Rajdhani", sans-serif',
+      "--clip": "6px", "--radius": "0",
+    },
+    ramp: [
+      [0.00, [61, 46, 20]], [0.35, [133, 96, 24]], [0.65, [201, 138, 45]],
+      [0.85, [247, 147, 26]], [1.00, [255, 240, 200]],
+    ],
+    border: "#ffd700", dim: "#3d2e14", empty: "#171005",
+  },
+  terminal: {
+    name: "Amber Terminal",
+    vars: {
+      "--bg": "#0c0802", "--bg2": "#161006", "--panel": "rgba(12, 8, 2, 0.92)",
+      "--border": "#3d2e10", "--text": "#ffcc66", "--muted": "#997a3d",
+      "--pink": "#ffaa00", "--cyan": "#ffd21e", "--yellow": "#fff2a8", "--purple": "#cc8800",
+      "--glow1": "rgba(255, 170, 0, 0.15)", "--glow2": "rgba(255, 210, 30, 0.10)",
+      "--glow3": "rgba(204, 136, 0, 0.12)",
+      "--grid-color": "rgba(255, 170, 0, 0.06)", "--horizon-color": "rgba(255, 170, 0, 0.5)",
+      "--scanline-opacity": "0.4",
+      "--font-display": '"Courier New", monospace', "--font-body": '"Courier New", monospace',
+      "--clip": "0px", "--radius": "2px",
+    },
+    ramp: [
+      [0.00, [50, 36, 10]], [0.35, [120, 84, 15]], [0.65, [204, 136, 0]],
+      [0.85, [255, 200, 80]], [1.00, [255, 245, 215]],
+    ],
+    border: "#ffd21e", dim: "#3d2e10", empty: "#141005",
+  },
+  arctic: {
+    name: "Arctic Ice",
+    vars: {
+      "--bg": "#0a1420", "--bg2": "#102033", "--panel": "rgba(10, 20, 32, 0.9)",
+      "--border": "#1f3a52", "--text": "#e0f4ff", "--muted": "#6f9ab5",
+      "--pink": "#5cc8ff", "--cyan": "#7fe3ff", "--yellow": "#bfefff", "--purple": "#3a7ca5",
+      "--glow1": "rgba(92, 200, 255, 0.16)", "--glow2": "rgba(127, 227, 255, 0.12)",
+      "--glow3": "rgba(58, 124, 165, 0.14)",
+      "--grid-color": "rgba(127, 227, 255, 0.08)", "--horizon-color": "rgba(92, 200, 255, 0.5)",
+      "--scanline-opacity": "0",
+      "--font-display": '"Orbitron", sans-serif', "--font-body": '"Rajdhani", sans-serif',
+      "--clip": "6px", "--radius": "4px",
+    },
+    ramp: [
+      [0.00, [23, 42, 60]], [0.35, [58, 124, 165]], [0.65, [92, 200, 255]],
+      [0.85, [170, 230, 255]], [1.00, [255, 255, 255]],
+    ],
+    border: "#7fe3ff", dim: "#1f3a52", empty: "#0d1a29",
+  },
+  colorblind: {
+    name: "Colorblind Safe",
+    vars: {
+      "--bg": "#f5f5f5", "--bg2": "#ffffff", "--panel": "rgba(255, 255, 255, 0.92)",
+      "--border": "#cccccc", "--text": "#1a1a1a", "--muted": "#5f5f5f",
+      "--pink": "#3b528b", "--cyan": "#21918c", "--yellow": "#fde725", "--purple": "#440154",
+      "--glow1": "rgba(59, 82, 139, 0.10)", "--glow2": "rgba(33, 145, 140, 0.08)",
+      "--glow3": "rgba(68, 1, 84, 0.08)",
+      "--grid-color": "rgba(33, 145, 140, 0.10)", "--horizon-color": "rgba(59, 82, 139, 0.4)",
+      "--scanline-opacity": "0",
+      "--font-display": '"Segoe UI", sans-serif', "--font-body": '"Segoe UI", sans-serif',
+      "--clip": "0px", "--radius": "6px",
+    },
+    ramp: [ // viridis: perceptually uniform, safe for all common CVD types
+      [0.00, [68, 1, 84]], [0.25, [59, 82, 139]], [0.50, [33, 145, 140]],
+      [0.75, [94, 201, 98]], [1.00, [253, 231, 37]],
+    ],
+    border: "#1a1a1a", dim: "#d0d0d0", empty: "#ebebeb",
+    light: true,
+  },
+};
+
+const DEFAULT_THEME = "cyberpunk";
+let currentThemeKey = DEFAULT_THEME;
+
+function applyTheme(key) {
+  const t = THEMES[key];
+  if (!t) return;
+  currentThemeKey = key;
+  for (const [k, v] of Object.entries(t.vars)) document.documentElement.style.setProperty(k, v);
+  // re-render all map visuals with the new ramp
+  if (window.worldData) {
+    rebuild();
+    if (selectedCountryISO3) {
+      showRegionOutlines(selectedCountryISO3);
+      if (!panelCountryClosed) {
+        const inCountry = filteredAttacks().filter(a => a.iso3 === selectedCountryISO3);
+        const layer = findFeatureLayer(selectedCountryISO3);
+        openPanel(layer ? (layer.feature.properties.name || selectedCountryISO3) : selectedCountryISO3, inCountry);
+      }
+    }
+  }
+  try { localStorage.setItem("pba-theme", key); } catch (e) { /* private mode */ }
+  announce(`Theme changed to ${t.name}.`);
+}
+
+function initThemePicker() {
+  const sel = document.getElementById("theme-select");
+  for (const [key, t] of Object.entries(THEMES)) {
+    const opt = document.createElement("option");
+    opt.value = key; opt.textContent = t.name;
+    sel.appendChild(opt);
+  }
+  let saved = null;
+  try { saved = localStorage.getItem("pba-theme"); } catch (e) { /* ignore */ }
+  sel.value = saved && THEMES[saved] ? saved : DEFAULT_THEME;
+  applyTheme(sel.value);
+  sel.addEventListener("change", () => applyTheme(sel.value));
+}
+
+// ======================= Metric toggle (per capita / total) =======================
+const metricSwitch = document.getElementById("metric-switch");
+const metricLabel = document.querySelector(".metric-pick label");
+metricSwitch.addEventListener("change", () => {
+  colorMetric = metricSwitch.checked ? "perCapita" : "total";
+  metricLabel.textContent = metricSwitch.checked ? "Per capita" : "Total attacks";
+  metricSwitch.setAttribute("aria-checked", String(metricSwitch.checked));
+  if (window.worldData) rebuild();
+  // also refresh the drilled-in region choropleth with the new metric
+  if (selectedCountryISO3) showRegionOutlines(selectedCountryISO3);
+  announce(metricSwitch.checked
+    ? "Heatmap now shows attacks per capita."
+    : "Heatmap now shows total attacks.");
+});
+
+// ======================= Heat colors (theme ramp) =======================
+function heatColor(count, max) {
+  const t = THEMES[currentThemeKey];
+  if (!count) return { fill: t.empty, stroke: t.dim, opacity: 0.5 };
+  const f = Math.min(1, Math.sqrt(count / max)); // sqrt scale so low counts are visible
+  const stops = t.ramp;
+  let c0 = stops[0], c1 = stops[stops.length - 1];
+  for (let i = 0; i < stops.length - 1; i++) {
+    if (f >= stops[i][0] && f <= stops[i + 1][0]) { c0 = stops[i]; c1 = stops[i + 1]; break; }
+  }
+  const frac = (f - c0[0]) / (c1[0] - c0[0] || 1);
+  const rgb = c0[1].map((v, i) => Math.round(v + frac * (c1[1][i] - v)));
+  return { fill: `rgb(${rgb.join(",")})`, stroke: t.border, opacity: 1 };
+}
+
+// ======================= World choropleth layer =======================
+function buildWorldLayer() {
+  if (worldLayer) { map.removeLayer(worldLayer); worldLayer = null; }
+  const max = choroMax();
+
+  worldLayer = L.geoJSON(window.worldData, {
+    pane: "world-choro",
+    style: feature => {
+      const c = counts[feature.id] || 0;
+      const f = choroFill(feature.id, max);
+      return {
+        color: c ? THEMES[currentThemeKey].border : THEMES[currentThemeKey].dim,
+        weight: c ? 1.2 : 0.5,
+        fillColor: f.fill,
+        fillOpacity: c ? 0.55 + 0.45 * (f.v === null ? 0.5 : Math.min(1, f.v / max)) : 0.3,
+        opacity: 1,
+      };
+    },
+    onEachFeature: (feature, layer) => {
+      const c = counts[feature.id] || 0;
+      const rate = rates[feature.id] || 0;
+      const f = choroFill(feature.id, max);
+      const name = feature.properties.name || feature.id;
+      const perM = POP_M[feature.id]
+        ? `${rate.toFixed(2)} attack${rate === 1 ? "" : "s"} per million citizens`
+        : "population data unavailable";
+      // Country tooltip content is built here, but the tooltip is only
+      // active in world view — see the tooltipopen gate below. On drill-in
+      // the whole-country tooltip is suppressed so only per-region
+      // tooltips appear.
+      layer.bindTooltip(
+        `<strong>${name}</strong><br>${c} attack${c === 1 ? "" : "s"} total<br>${perM}`,
+        { className: "map-tooltip", sticky: true }
+      );
+      // gate: never show the whole-country tooltip for the SELECTED country
+      // (per-region tooltips cover it); other countries keep their tooltips.
+      layer.on("tooltipopen", ev => {
+        if (selectedCountryISO3 === feature.id) map.closeTooltip(ev.tooltip);
+      });
+      layer.on("mouseover", () => {
+        if (selectedCountryISO3) return;
+        layer.setStyle({
+          weight: c ? 2.5 : 1.2,
+          color: THEMES[currentThemeKey].border,
+          fillOpacity: c ? 0.85 : 0.45,
+        });
+      });
+      layer.on("mouseout", () => {
+        if (selectedCountryISO3) return;
+        layer.setStyle({
+          weight: c ? 1.2 : 0.5,
+          color: c ? THEMES[currentThemeKey].border : THEMES[currentThemeKey].dim,
+          fillOpacity: c ? 0.55 + 0.45 * (f.v === null ? 0.5 : Math.min(1, f.v / max)) : 0.3,
+        });
+      });
+      layer.on("click", () => {
+        // If already zoomed into this country, don't reset the zoom —
+        // but if the user had closed the country panel with ✕, re-open it.
+        if (selectedCountryISO3 === feature.id) {
+          if (panelCountryClosed) {
+            panelCountryClosed = false;
+            const inCountry = filteredAttacks().filter(a => a.iso3 === feature.id);
+            openPanel(name, inCountry);
+          }
+          return;
+        }
+        selectCountry(feature.id, name);
+      });
+    },
+  }).addTo(map);
+
+  updateLegend(max);
+}
+
+// ======================= Drill-down world-layer styling =======================
+// While a country is drilled in, style every country in the world choropleth:
+// the SELECTED country's whole-country fill and stroke are completely removed
+// (only its regional choropleth renders), and every OTHER country reverts to
+// its normal country-level color and country tooltip. Called on every
+// selectCountry / syncYears / rebuild with a selected country so the states
+// stay consistent across year filters, theme changes, and metric toggles.
+function applyDrillStyles(iso3) {
+  if (!worldLayer) return;
+  worldLayer.eachLayer(l => {
+    const sel = iso3 && l.feature.id === iso3;
+    l.setStyle(sel
+      ? { fillOpacity: 0, opacity: 0, weight: 0 } // hide whole-country color/stroke
+      : (function () {
+          const c = counts[l.feature.id] || 0;
+          const f = choroFill(l.feature.id, choroMax());
+          return {
+            color: c ? THEMES[currentThemeKey].border : THEMES[currentThemeKey].dim,
+            weight: c ? 1.2 : 0.5,
+            fillColor: f.fill,
+            fillOpacity: c ? 0.55 + 0.45 * (f.v === null ? 0.5 : Math.min(1, f.v / choroMax())) : 0.3,
+            opacity: 1,
+          };
+        })());
+  });
+}
+
+// ======================= Legend =======================
+function updateLegend(max) {
+  document.querySelector("#legend h3").textContent =
+    colorMetric === "perCapita" ? "Attacks per million citizens" : "Attacks per country";
+  const sw = document.getElementById("legend-swatches");
+  sw.innerHTML = "";
+  for (let i = 0; i < 8; i++) {
+    const v = max * Math.pow(i / 7, 2);
+    const col = heatColor(Math.max(v, 1e-9), max);
+    const d = document.createElement("div");
+    d.style.background = col.fill;
+    sw.appendChild(d);
+  }
+  document.getElementById("legend-max").textContent = max >= 10 ? max.toFixed(0) : max.toFixed(1);
+}
+
+// ======================= Country drill-down =======================
+function selectCountry(iso3, name) {
+  selectedCountryISO3 = iso3;
+  const inCountry = filteredAttacks().filter(a => a.iso3 === iso3);
+  if (!inCountry.length) return;
+
+  // Deliberately no fitBounds / setView / pan here: the viewport stays exactly
+  // where the user left it. Region details render in place at the current
+  // zoom, whether or not the country is on screen.
+
+  // Drilled-in view: the selected country's whole-country fill and stroke are
+  // completely removed — ONLY the regional choropleth (built by
+  // showRegionOutlines) renders inside it, so region colors read independently.
+  applyDrillStyles(iso3);
+  buildDetails(); // drilled in: hide the faint global texture (it sits behind the opaque region choropleth)
+
+  // Defer the expensive region-choropleth build (point-in-polygon population
+  // math, edge-segment hashing, layer construction) to the next frame so the
+  // drill styles above are applied and painted first.
+  const targetIso = iso3;
+  requestAnimationFrame(() => {
+    if (selectedCountryISO3 === targetIso) showRegionOutlines(targetIso);
+  });
+  panelWorldClosed = false;   // drilling in resets the world close state
+  panelCountryClosed = false; // and the country close state
+  openPanel(name, inCountry);
+  announceCountry(iso3, name, inCountry.length);
+  document.getElementById("btn-world").style.display = "";
+}
+
+function findFeatureLayer(iso3) {
+  if (!worldLayer) return null;
+  let found = null;
+  worldLayer.eachLayer(l => { if (l.feature.id === iso3) found = l; });
+  return found;
+}
+
+// ======================= Side panel =======================
+// ======================= Side panel =======================
+// mode "country": full panel (drilled into a country / city).
+// mode "world":   collapsed header-only box listing the total; click
+//                "Expand" to reveal the full filtered attack list.
+let panelWorldExpanded = false;    // user's expand choice for world view
+let panelCountryExpanded = true;   // user's expand choice for country view (default: expanded)
+let panelWorldClosed = false;      // user explicitly closed the world summary box
+let panelCountryClosed = false;    // user explicitly closed the country panel (reopened on next click)
+let currentPanelMode = "world";    // last openPanel mode (drives which toggle the expand button affects)
+function openPanel(title, items, countryName, mode = "country") {
+  currentPanelMode = mode;
+  const panel = document.getElementById("panel");
+  document.getElementById("panel-title").textContent = title;
+  document.getElementById("panel-sub").textContent =
+    `${items.length} attack${items.length === 1 ? "" : "s"} recorded`;
+  const list = document.getElementById("panel-list");
+  list.setAttribute("role", "list");
+  list.innerHTML = "";
+  for (const a of items) {
+    const div = document.createElement("div");
+    div.className = "attack-item";
+    div.setAttribute("role", "listitem");
+    div.setAttribute("tabindex", "0");
+    const links = (a.links || []).map(l => ` <a href="${l.url}" target="_blank" rel="noopener">${l.label || "link"}</a>`).join("");
+    div.innerHTML = `
+      <div class="date">${a.date.raw}${a.city ? " — " + a.city : ""}</div>
+      <div class="loc">Victim: ${escapeHtml(a.victim || "Unidentified")}</div>
+      <div class="desc">${escapeHtml(a.description)}${links}</div>`;
+    list.appendChild(div);
+  }
+
+  const expandBtn = document.getElementById("panel-expand");
+  if (mode === "world") {
+    // auto-collapse unless the user previously expanded it
+    panel.classList.toggle("collapsed", !panelWorldExpanded);
+    expandBtn.style.display = "";
+    expandBtn.textContent = panelWorldExpanded ? "Collapse" : "Expand";
+    expandBtn.setAttribute("aria-expanded", String(panelWorldExpanded));
+  } else {
+    // country mode: same expand/collapse affordance; expanded by default
+    panel.classList.toggle("collapsed", !panelCountryExpanded);
+    expandBtn.style.display = "";
+    expandBtn.textContent = panelCountryExpanded ? "Collapse" : "Expand";
+    expandBtn.setAttribute("aria-expanded", String(panelCountryExpanded));
+  }
+
+  panel.classList.add("open");
+  // Let Leaflet re-measure now that the panel may have changed the layout
+  setTimeout(() => map.invalidateSize(), 320);
+  scheduleSliderRefresh();
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+}
+
+document.getElementById("panel-close").addEventListener("click", () => {
+  document.getElementById("panel").classList.remove("open");
+  // don't auto-reopen until state changes again — track per mode so
+  // clicking inside the drilled country re-displays the panel.
+  if (currentPanelMode === "country") panelCountryClosed = true;
+  else panelWorldClosed = true;
+  scheduleSliderRefresh();
+});
+
+document.getElementById("panel-expand").addEventListener("click", () => {
+  const panel = document.getElementById("panel");
+  const expandBtn = document.getElementById("panel-expand");
+  let expanded;
+  if (currentPanelMode === "country") {
+    panelCountryExpanded = !panelCountryExpanded;
+    expanded = panelCountryExpanded;
+  } else {
+    panelWorldExpanded = !panelWorldExpanded;
+    expanded = panelWorldExpanded;
+  }
+  panel.classList.toggle("collapsed", !expanded);
+  expandBtn.textContent = expanded ? "Collapse" : "Expand";
+  expandBtn.setAttribute("aria-expanded", String(expanded));
+  setTimeout(() => map.invalidateSize(), 330);
+  scheduleSliderRefresh();
+  if (expanded) {
+    announce("Full attack list expanded.");
+  } else {
+    announce("Attack list minimized.");
+  }
+});
+
+// ======================= World view reset =======================
+function worldView() {
+  selectedCountryISO3 = null;
+  hideRegionOutlines();
+  buildDetails(); // restore the faint global texture now that we're back in world view
+  document.getElementById("btn-world").style.display = "none";
+  goWorldView();
+  rebuild();
+  announceFilterState();
+  scheduleSliderRefresh();
+  // re-open as the collapsed world-view summary box (unless user closed it)
+  panelWorldClosed = false; // state changed: back to world view
+  if (window.worldData) openPanel("All attacks", filteredAttacks(), null, "world");
+}
+document.getElementById("btn-world").addEventListener("click", worldView);
+
+// ======================= Year filter =======================
+const yrMin = document.getElementById("yr-min");
+const yrMax = document.getElementById("yr-max");
+const yrLabel = document.getElementById("year-label");
+
+// ---------- Year thumb tooltip ----------
+const thumbTip = document.getElementById("thumb-tip");
+const rangeWrap = document.getElementById("range-wrap");
+let tipTarget = null; // which slider is hovered/dragged
+
+// horizontal position of the range input's thumb, in px within the wrap
+function thumbPosition(input) {
+  const wrap = document.getElementById("range-wrap");
+  const w = wrap.clientWidth || 300;
+  const min = parseFloat(input.min), max = parseFloat(input.max);
+  const t = (parseFloat(input.value) - min) / (max - min);
+  // thumbs have ~16px width; track is inset by half a thumb on each side
+  const pad = 8;
+  return pad + t * (w - pad * 2);
+}
+
+// Draw the fill between the two thumbs using the SAME math as thumbPosition
+// so the line never extends past either thumb.
+function updateRangeFill() {
+  const fill = document.getElementById("range-fill");
+  if (!fill) return;
+  const left = thumbPosition(yrMin);
+  const right = thumbPosition(yrMax);
+  fill.style.left = left + "px";
+  fill.style.width = Math.max(0, right - left) + "px";
+}
+
+// Re-measure the slider geometry — needed after anything that can change the
+// header layout (panel open/close, wrapping) so the fill and tooltip never
+// sit at stale pixel positions. Fires on the next frame and again after the
+// 320ms panel transition finishes.
+let fillRaf = 0;
+function scheduleSliderRefresh() {
+  if (!fillRaf) {
+    fillRaf = requestAnimationFrame(() => {
+      fillRaf = 0;
+      updateRangeFill();
+      updateThumbTip();
+    });
+  }
+  clearTimeout(scheduleSliderRefresh._t);
+  scheduleSliderRefresh._t = setTimeout(() => {
+    updateRangeFill();
+    updateThumbTip();
+  }, 340);
+}
+
+function showThumbTip(input) {
+  tipTarget = input;
+  thumbTip.textContent = input.value;
+  placeThumbTip(input);
+  thumbTip.classList.add("visible");
+}
+
+// Place the tooltip, clamped inside the slider's own width so it can never
+// spill over the year text to the right (or the "Year range" label to the left).
+function placeThumbTip(input) {
+  const tip = thumbTip;
+  tip.textContent = input.value;
+  const wrap = document.getElementById("range-wrap");
+  const w = wrap.clientWidth || 300;
+  const half = (tip.offsetWidth || 0) / 2;
+  let left = thumbPosition(input);
+  const raw = left;
+  left = Math.max(half, Math.min(w - half, left));
+  tip.style.left = left + "px";
+  // keep the arrow pointing at the thumb even when the tip is clamped
+  const arrowOffset = raw - left;
+  tip.style.setProperty("--tip-arrow",
+    (50 + (arrowOffset / Math.max(tip.offsetWidth, 1)) * 100).toFixed(1) + "%");
+}
+
+function updateThumbTip() {
+  if (tipTarget) placeThumbTip(tipTarget);
+}
+
+for (const input of [yrMin, yrMax]) {
+  input.addEventListener("mouseenter", () => showThumbTip(input));
+  input.addEventListener("mouseleave", () => { tipTarget = null; thumbTip.classList.remove("visible"); });
+  input.addEventListener("input", () => { if (tipTarget === input) updateThumbTip(); });
+  // Touch: show tooltip on drag start, hide shortly after drag ends
+  input.addEventListener("touchstart", () => showThumbTip(input), { passive: true });
+  input.addEventListener("touchend", () => {
+    setTimeout(() => { tipTarget = null; thumbTip.classList.remove("visible"); }, 900);
+  }, { passive: true });
+}
+// when thumbs cross (values swap), keep the tooltip pinned to the hovered element
+new MutationObserver(() => updateThumbTip()).observe(yrLabel, { childList: true });
+window.addEventListener("resize", () => { updateRangeFill(); updateThumbTip(); });
+
+function syncYears() {
+  let lo = parseInt(yrMin.value, 10), hi = parseInt(yrMax.value, 10);
+  if (lo > hi) [lo, hi] = [hi, lo];
+  yearMin = lo; yearMax = hi;
+  yrLabel.textContent = lo === hi ? `Year: ${lo}` : `Years: ${lo}–${hi}`;
+
+  updateRangeFill();
+  updateThumbTip();
+
+  // Announce filter changes to screen readers (debounced for drag)
+  clearTimeout(announceFilterState._t);
+  announceFilterState._t = setTimeout(announceFilterState, 300);
+
+  if (selectedCountryISO3) {
+    // stay in country view, refresh region choropleth + panel (don't reopen if user closed it)
+    showRegionOutlines(selectedCountryISO3);
+    if (!panelCountryClosed) {
+      const inCountry = filteredAttacks().filter(a => a.iso3 === selectedCountryISO3);
+      const layer = findFeatureLayer(selectedCountryISO3);
+      openPanel(layer ? (layer.feature.properties.name || selectedCountryISO3) : selectedCountryISO3, inCountry);
+    }
+  } else if (window.worldData && !panelWorldClosed) {
+    // world view: collapsed header box with the filtered total
+    openPanel("All attacks", filteredAttacks(), null, "world");
+  }
+    computeCounts();
+    buildWorldLayer();
+    if (selectedCountryISO3 && worldLayer) applyDrillStyles(selectedCountryISO3);
+}
+
+yrMin.addEventListener("input", syncYears);
+yrMax.addEventListener("input", syncYears);
+window.addEventListener("resize", syncYears);
+
+document.getElementById("btn-all").addEventListener("click", () => {
+  yrMin.value = YEARS.MIN; yrMax.value = YEARS.MAX; syncYears();
+});
+document.getElementById("btn-latest").addEventListener("click", () => {
+  yrMin.value = YEARS.MAX; yrMax.value = YEARS.MAX; syncYears();
+});
+
+function rebuild() {
+    computeCounts();
+    buildWorldLayer();
+    buildDetails();
+    buildCountryLabels();
+    if (selectedCountryISO3 && worldLayer) applyDrillStyles(selectedCountryISO3);
+}
+
+initThemePicker();
+buildGraticule();
+
+// Keep Leaflet's zoom controls below the header overlay. The header is
+// position:absolute over the map and can wrap to multiple rows on narrow
+// screens, so measure it and set the offset on resize / font-load too.
+function positionZoom() {
+  const h = document.getElementById("header");
+  if (!h) return;
+  document.documentElement.style.setProperty("--zoom-offset", (h.offsetHeight + 10) + "px");
+}
+positionZoom();
+window.addEventListener("resize", positionZoom);
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(positionZoom);
+
+loadAll().then(syncYears).catch(err => {
+  document.body.insertAdjacentHTML("afterbegin",
+    `<div style="position:absolute;top:60px;left:12px;z-index:2000;background:rgba(10,6,24,0.95);border:1px solid #ff2ec4;color:#eae6ff;padding:12px;border-radius:0;box-shadow:0 0 16px rgba(255,46,196,0.5);font-size:13px;font-family:Rajdhani,sans-serif">
+     Failed to load data: ${escapeHtml(err.message)}. Serve the dashboard over HTTP (e.g. <code>python3 -m http.server</code>) rather than opening the file directly.</div>`);
+});
+});
+</script>
+</body>
+</html>
